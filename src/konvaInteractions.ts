@@ -1,6 +1,27 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import type Konva from 'konva';
+
+const COARSE_POINTER_QUERY = '(pointer: coarse)';
+
+const readCoarsePointer = (): boolean =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(COARSE_POINTER_QUERY).matches
+    : false;
+
+export const useIsCoarsePointer = (): boolean => {
+  const [isCoarsePointer, setIsCoarsePointer] = useState(readCoarsePointer);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mediaQuery = window.matchMedia(COARSE_POINTER_QUERY);
+    const handleChange = () => setIsCoarsePointer(mediaQuery.matches);
+    mediaQuery.addEventListener('change', handleChange);
+    return () => mediaQuery.removeEventListener('change', handleChange);
+  }, []);
+
+  return isCoarsePointer;
+};
 
 type DragEventHandler = (event: Konva.KonvaEventObject<DragEvent>) => void;
 
@@ -44,19 +65,31 @@ export const useAxisLockedDrag = (afterDragMove?: () => void): AxisLockedDragHan
   return { onDragStart, onDragMove };
 };
 
-export const useSelectedTransformer = <TNode extends Konva.Node>(
+export const useSelectedTransformer = (
   isSelected: boolean,
-  nodeRef: RefObject<TNode | null>,
+  targetId: string | null,
+  containerRef: RefObject<Konva.Container | null>,
   transformerRef: RefObject<Konva.Transformer | null>,
-  afterAttach?: () => void,
+  refreshKey?: string | number,
+  afterAttach?: (node: Konva.Node, transformer: Konva.Transformer) => void,
 ): void => {
+  const onAttach = useEffectEvent((node: Konva.Node, transformer: Konva.Transformer) => {
+    afterAttach?.(node, transformer);
+  });
+
   useEffect(() => {
-    const node = nodeRef.current;
     const transformer = transformerRef.current;
-    if (!isSelected || !node || !transformer) return;
+    if (!transformer) return;
+    const node = isSelected && targetId ? containerRef.current?.findOne(`#${targetId}`) : null;
+    if (!node) {
+      transformer.nodes([]);
+      transformer.getLayer()?.batchDraw();
+      return;
+    }
 
     transformer.nodes([node]);
+    onAttach(node, transformer);
+    transformer.forceUpdate();
     transformer.getLayer()?.batchDraw();
-    afterAttach?.();
-  }, [afterAttach, isSelected, nodeRef, transformerRef]);
+  }, [containerRef, isSelected, refreshKey, targetId, transformerRef]);
 };

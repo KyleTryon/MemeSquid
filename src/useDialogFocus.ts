@@ -32,6 +32,7 @@ export function useDialogFocus<T extends HTMLElement = HTMLDivElement>(
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusDialog = window.requestAnimationFrame(() => {
+      if (dialog.contains(document.activeElement)) return;
       const visibleControls = getVisibleControls();
       const initialFocus =
         visibleControls.find((element) => element.hasAttribute('data-dialog-initial-focus')) ??
@@ -41,6 +42,7 @@ export function useDialogFocus<T extends HTMLElement = HTMLDivElement>(
     });
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -75,10 +77,10 @@ export function useDialogFocus<T extends HTMLElement = HTMLDivElement>(
       }
     };
 
-    document.addEventListener('keydown', handleKeyDown, true);
+    document.addEventListener('keydown', handleKeyDown);
     return () => {
       window.cancelAnimationFrame(focusDialog);
-      document.removeEventListener('keydown', handleKeyDown, true);
+      document.removeEventListener('keydown', handleKeyDown);
       if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus();
     };
   }, [isOpen, trapFocus]);

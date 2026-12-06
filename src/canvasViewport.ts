@@ -77,3 +77,83 @@ export const getImageActionsPosition = (
     y: Math.max(padding, Math.min(preferredY, viewport.height - toolbar.height - padding)),
   };
 };
+
+export const STAGE_BLEED_CSS = 56;
+
+export interface StageViewportMetrics {
+  stageScale: number;
+  cssScale: number;
+  stageBleed: number;
+  stageWidth: number;
+  stageHeight: number;
+}
+
+export const getStageViewportMetrics = (
+  canvasWidth: number,
+  canvasHeight: number,
+  canvasZoom: number,
+  bleedCss: number = STAGE_BLEED_CSS,
+): StageViewportMetrics => {
+  const safeZoom = Math.max(canvasZoom, 0.0001);
+  const stageScale = Math.min(1, safeZoom);
+  const cssScale = safeZoom / stageScale;
+  const stageBleed = bleedCss / cssScale;
+
+  return {
+    stageScale,
+    cssScale,
+    stageBleed,
+    stageWidth: canvasWidth * stageScale + stageBleed * 2,
+    stageHeight: canvasHeight * stageScale + stageBleed * 2,
+  };
+};
+
+export interface TransformerHandleMetrics {
+  anchorSize: number;
+  hitStrokeWidth: number;
+  borderStrokeWidth: number;
+  anchorStrokeWidth: number;
+  anchorCornerRadius: number;
+  rotateAnchorOffset: number;
+  padding: number;
+}
+
+export const getTransformerHandleMetrics = (
+  cssScale: number,
+  isCoarsePointer: boolean,
+  isText: boolean,
+): TransformerHandleMetrics => {
+  const scale = Math.max(cssScale, 1);
+  const visualCss = isCoarsePointer ? 18 : 10;
+  const hitTargetCss = isCoarsePointer ? 44 : 18;
+
+  return {
+    anchorSize: visualCss / scale,
+    hitStrokeWidth: Math.max(0, hitTargetCss - visualCss) / scale,
+    borderStrokeWidth: (isCoarsePointer ? 2 : 1.5) / scale,
+    anchorStrokeWidth: (isCoarsePointer ? 2 : 1.5) / scale,
+    anchorCornerRadius: (isCoarsePointer ? 4 : 2) / scale,
+    rotateAnchorOffset: (isCoarsePointer ? 32 : 26) / scale,
+    padding: (isText && isCoarsePointer ? 8 : 0) / scale,
+  };
+};
+
+export const getEnabledTransformerAnchors = (
+  displayWidth: number,
+  displayHeight: number,
+  isCoarsePointer: boolean,
+): string[] => {
+  const includeHorizontalSides = !isCoarsePointer || displayWidth >= 96;
+  const includeVerticalSides = !isCoarsePointer || displayHeight >= 96;
+
+  return [
+    'top-left',
+    ...(includeHorizontalSides ? ['top-center'] : []),
+    'top-right',
+    ...(includeVerticalSides ? ['middle-right'] : []),
+    'bottom-right',
+    ...(includeHorizontalSides ? ['bottom-center'] : []),
+    'bottom-left',
+    ...(includeVerticalSides ? ['middle-left'] : []),
+  ];
+};

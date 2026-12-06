@@ -21,11 +21,9 @@ const nonZeroScale = (scale: number | undefined): number => {
 export const constrainImageTransform = (
   previousBox: TransformBox,
   nextBox: TransformBox,
+  minimumSize: number = MINIMUM_IMAGE_SIZE,
 ): TransformBox => {
-  if (
-    Math.abs(nextBox.width) < MINIMUM_IMAGE_SIZE ||
-    Math.abs(nextBox.height) < MINIMUM_IMAGE_SIZE
-  ) {
+  if (Math.abs(nextBox.width) < minimumSize || Math.abs(nextBox.height) < minimumSize) {
     return previousBox;
   }
 

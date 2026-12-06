@@ -2,10 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyImageCrop,
+  createCanvasCropProjection,
+  createImageCropProjection,
+  CROP_ALL_HANDLES,
   CROP_ASPECT_OPTIONS,
+  CROP_CORNER_HANDLES,
   fitCropToAspectRatio,
   getCropAspectRatio,
   getFullCrop,
+  moveCropRect,
+  resizeCropRect,
 } from './cropGeometry';
 import type { ImageElement } from './types';
 
@@ -116,4 +122,141 @@ void test('applying a cropped image preserves transforms and the original snapsh
   assert.equal(original.y, 200);
   assert.equal(applied.image, original.image);
   assert.deepEqual(applied.crop, draft);
+});
+
+void test('moving a crop rect translates within bounds without changing dimensions', () => {
+  const bounds = { width: 800, height: 600 };
+  const start = { x: 100, y: 120, width: 300, height: 200 };
+  assert.deepEqual(moveCropRect(start, 50, -30, bounds), {
+    x: 150,
+    y: 90,
+    width: 300,
+    height: 200,
+  });
+  assert.deepEqual(moveCropRect(start, -500, 1000, bounds), {
+    x: 0,
+    y: 400,
+    width: 300,
+    height: 200,
+  });
+  assert.deepEqual(moveCropRect(getFullCrop(bounds), 80, -80, bounds), getFullCrop(bounds));
+});
+
+void test('freeform resize keeps the opposite edge fixed and respects minimum size and bounds', () => {
+  const bounds = { width: 800, height: 600 };
+  const start = { x: 100, y: 120, width: 300, height: 200 };
+  for (const handle of CROP_ALL_HANDLES) {
+    const shrunkPastMin = resizeCropRect(start, handle, 0, 0, bounds, null, 64);
+    assert.deepEqual(shrunkPastMin, start);
+
+    const moved = resizeCropRect(
+      start,
+      handle,
+      handle.includes('left') ? -40 : handle.includes('right') ? 40 : 0,
+      handle.includes('top') ? -30 : handle.includes('bottom') ? 30 : 0,
+      bounds,
+      null,
+      64,
+    );
+    assert.ok(moved.x >= 0 && moved.y >= 0);
+    assert.ok(moved.x + moved.width <= bounds.width);
+    assert.ok(moved.y + moved.height <= bounds.height);
+    if (!handle.includes('left')) assert.equal(moved.x, start.x);
+    if (!handle.includes('right')) assert.equal(moved.x + moved.width, start.x + start.width);
+    if (!handle.includes('top')) assert.equal(moved.y, start.y);
+    if (!handle.includes('bottom')) assert.equal(moved.y + moved.height, start.y + start.height);
+  }
+
+  assert.deepEqual(resizeCropRect(start, 'top-left', 999, 999, bounds, null, 64), {
+    x: 336,
+    y: 256,
+    width: 64,
+    height: 64,
+  });
+  assert.deepEqual(resizeCropRect(start, 'bottom-right', 999, 999, bounds, null, 64), {
+    x: 100,
+    y: 120,
+    width: 700,
+    height: 480,
+  });
+});
+
+void test('locked-ratio resize keeps exact ratio, opposite corner anchored, and bounds intact', () => {
+  const bounds = { width: 1000, height: 800 };
+  const start = { x: 200, y: 150, width: 400, height: 300 };
+  const ratio = 4 / 3;
+
+  for (const handle of CROP_CORNER_HANDLES) {
+    const anchorX = handle.includes('left') ? start.x + start.width : start.x;
+    const anchorY = handle.includes('top') ? start.y + start.height : start.y;
+
+    for (const [dx, dy] of [
+      [-120, -40],
+      [120, 90],
+      [-999, -999],
+      [999, 999],
+    ]) {
+      const next = resizeCropRect(start, handle, dx, dy, bounds, ratio, 64);
+      assert.ok(Math.abs(next.width / next.height - ratio) < 1e-10);
+      assert.ok(next.width >= 64 && next.height >= 64);
+      assert.ok(next.x >= -1e-10 && next.y >= -1e-10);
+      assert.ok(next.x + next.width <= bounds.width + 1e-10);
+      assert.ok(next.y + next.height <= bounds.height + 1e-10);
+
+      const nextAnchorX = handle.includes('left') ? next.x + next.width : next.x;
+      const nextAnchorY = handle.includes('top') ? next.y + next.height : next.y;
+      assert.ok(Math.abs(nextAnchorX - anchorX) < 1e-10);
+      assert.ok(Math.abs(nextAnchorY - anchorY) < 1e-10);
+    }
+  }
+});
+
+void test('crop projections round-trip coordinates across zoom, rotation, and flips', (context) => {
+  const previousImageType = Object.getOwnPropertyDescriptor(globalThis, 'HTMLImageElement');
+  Object.defineProperty(globalThis, 'HTMLImageElement', { configurable: true, value: class {} });
+  context.after(() => {
+    if (previousImageType) Object.defineProperty(globalThis, 'HTMLImageElement', previousImageType);
+    else Reflect.deleteProperty(globalThis, 'HTMLImageElement');
+  });
+
+  const canvasProjection = createCanvasCropProjection(0.25);
+  assert.deepEqual(canvasProjection.sourceToScreen(400, 200), { x: 100, y: 50 });
+  assert.deepEqual(canvasProjection.screenDeltaToSourceDelta(25, -10), { x: 100, y: -40 });
+  assert.deepEqual(canvasProjection.unitX, { x: 1, y: 0 });
+  assert.deepEqual(canvasProjection.unitY, { x: 0, y: 1 });
+
+  for (const [rotation, scaleX, scaleY] of [
+    [0, 1, 1],
+    [90, 1, 1],
+    [45, -1.5, 2],
+    [135, -1, -1],
+  ]) {
+    const sourceSize = { width: 800, height: 600 };
+    const image: ImageElement = {
+      id: 'image-proj',
+      type: 'image',
+      image: sourceSize as HTMLCanvasElement,
+      x: 150,
+      y: 90,
+      width: 400,
+      height: 300,
+      crop: { x: 100, y: 50, width: 400, height: 300 },
+      rotation,
+      scaleX,
+      scaleY,
+    };
+    const projection = createImageCropProjection(image, sourceSize, 0.5);
+    const p0 = projection.sourceToScreen(120, 80);
+    const p1 = projection.sourceToScreen(240, 140);
+    const roundTrip = projection.screenDeltaToSourceDelta(p1.x - p0.x, p1.y - p0.y);
+    assert.ok(Math.abs(roundTrip.x - 120) < 1e-9);
+    assert.ok(Math.abs(roundTrip.y - 60) < 1e-9);
+    assert.ok(Math.abs(Math.hypot(projection.unitX.x, projection.unitX.y) - 1) < 1e-9);
+    assert.ok(Math.abs(Math.hypot(projection.unitY.x, projection.unitY.y) - 1) < 1e-9);
+
+    const stepX = projection.sourceToScreen(101, 100);
+    const base = projection.sourceToScreen(100, 100);
+    const dotX = (stepX.x - base.x) * projection.unitX.x + (stepX.y - base.y) * projection.unitX.y;
+    assert.ok(dotX > 0);
+  }
 });

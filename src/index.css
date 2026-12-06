@@ -273,6 +273,70 @@ button:disabled {
   .field-input:focus {
     border-color: var(--color-accent);
   }
+
+  .touch-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+  }
+
+  .touch-slider::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--color-border-strong);
+  }
+
+  .touch-slider::-moz-range-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--color-border-strong);
+  }
+
+  .touch-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 26px;
+    height: 26px;
+    margin-top: -10px;
+    border-radius: 9999px;
+    background: var(--color-accent);
+    border: 2px solid var(--color-content-strong);
+    box-shadow: 0 1px 4px rgb(0 0 0 / 45%);
+    cursor: pointer;
+    transition: background-color 150ms ease;
+  }
+
+  .touch-slider::-webkit-slider-thumb:hover {
+    background: var(--color-accent-hover);
+  }
+
+  .touch-slider::-moz-range-thumb {
+    width: 26px;
+    height: 26px;
+    border-radius: 9999px;
+    background: var(--color-accent);
+    border: 2px solid var(--color-content-strong);
+    box-shadow: 0 1px 4px rgb(0 0 0 / 45%);
+    cursor: pointer;
+    transition: background-color 150ms ease;
+  }
+
+  .touch-slider::-moz-range-thumb:hover {
+    background: var(--color-accent-hover);
+  }
+
+  @media (pointer: fine) {
+    .touch-slider::-webkit-slider-thumb {
+      width: 16px;
+      height: 16px;
+      margin-top: -5px;
+    }
+
+    .touch-slider::-moz-range-thumb {
+      width: 16px;
+      height: 16px;
+    }
+  }
 }
 
 .keyboard-layer-controls {
