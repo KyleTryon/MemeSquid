@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom';
 import {
   Stage,
   Layer,
+  Group,
   Image as KonvaImage,
   Text,
   Transformer,
@@ -58,11 +59,13 @@ import {
   type CropRect,
 } from './types';
 import { constrainImageTransform, getCenteredImageFlip } from './imageTransforms';
-import type { TransformAxis } from './imageTransforms';
+import type { TransformAxis, TransformBox } from './imageTransforms';
 import {
   applyImageCrop,
   areCropRectsEqual,
   clampCropRect,
+  createCanvasCropProjection,
+  createImageCropProjection,
   fitCropToAspectRatio,
   getCropAspectRatio,
   getFullCrop,
@@ -70,13 +73,18 @@ import {
   roundCropRect,
 } from './cropGeometry';
 import {
+  STAGE_BLEED_CSS,
   clampZoom,
+  getEnabledTransformerAnchors,
   getLogicalPointAtClientPosition,
   getImageActionsPosition,
   getPinchZoom,
   getPointCenter,
   getPointDistance,
   getScrollDeltaForLogicalPoint,
+  getStageViewportMetrics,
+  getTransformerHandleMetrics,
+  type StageViewportMetrics,
   type ViewportPoint,
 } from './canvasViewport';
 import { patchItemById, removeItemById, updateItemById } from './collectionUtils';
@@ -97,7 +105,7 @@ import {
   createPastedTextElement,
 } from './textClipboard';
 import type { ItemPatch } from './collectionUtils';
-import { useAxisLockedDrag, useSelectedTransformer } from './konvaInteractions';
+import { useAxisLockedDrag, useIsCoarsePointer, useSelectedTransformer } from './konvaInteractions';
 import { usePwaInstall } from './usePwaInstall';
 import { ColorPicker } from './ColorPicker';
 import { NumericInput } from './NumericInput';
@@ -106,6 +114,7 @@ import type { CatalogTemplate } from './templateCatalog/catalog';
 import { useDialogFocus } from './useDialogFocus';
 import { useFeedback } from './useFeedback';
 import { FeedbackNotice } from './FeedbackNotice';
+import { CropOverlay } from './CropOverlay';
 import { CropProperties } from './CropProperties';
 import type { CropAspect } from './cropGeometry';
 import { readImageFile, downloadImage, copyCanvasToClipboard } from './imageFiles';
@@ -143,8 +152,6 @@ const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xm
 const IMAGE_ACCEPT = IMAGE_MIME_TYPES.join(',');
 const isSupportedImageMimeType = (mimeType: string) =>
   IMAGE_MIME_TYPES.some((validType) => validType === mimeType);
-const CROP_CORNER_ANCHORS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
-const TRANSFORMER_ANCHOR_SIZE = window.matchMedia('(pointer: coarse)').matches ? 22 : 10;
 
 const ALIGNMENT_OPTIONS = [
   { value: 'tl', label: 'Top left' },
@@ -164,9 +171,6 @@ type CanvasSide = 'top' | 'right' | 'bottom' | 'left';
 type CanvasAnchor = AlignmentPosition;
 type ExpansionMode = 'blank' | 'text' | 'image';
 type CanvasPointerEvent = Konva.KonvaEventObject<MouseEvent | TouchEvent>;
-
-const getCanvasPointerPosition = (event: CanvasPointerEvent) =>
-  event.target.getStage()?.getPointerPosition() ?? null;
 
 interface EditorSnapshot {
   canvas: CanvasState | null;
@@ -202,6 +206,7 @@ interface BottomSheetDragHandlers {
   onPointerMove: (event: React.PointerEvent<HTMLDivElement>) => void;
   onPointerUp: (event: React.PointerEvent<HTMLDivElement>) => void;
   onPointerCancel: (event: React.PointerEvent<HTMLDivElement>) => void;
+  onLostPointerCapture: (event: React.PointerEvent<HTMLDivElement>) => void;
 }
 
 const BOTTOM_SHEET_DISMISS_DISTANCE = 96;
@@ -221,7 +226,9 @@ const useBottomSheetDrag = (onClose: () => void): BottomSheetDragHandlers => {
   }, []);
 
   const onPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (window.matchMedia('(min-width: 768px)').matches) return;
+    if (!event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    if (event.target instanceof HTMLElement && event.target.closest('button')) return;
 
     pointerIdRef.current = event.pointerId;
     startYRef.current = event.clientY;
@@ -259,6 +266,7 @@ const useBottomSheetDrag = (onClose: () => void): BottomSheetDragHandlers => {
     onPointerMove,
     onPointerUp: finishDrag,
     onPointerCancel: finishDrag,
+    onLostPointerCapture: finishDrag,
   };
 };
 
@@ -268,20 +276,30 @@ const getBottomSheetStyle = (dragOffset: number): React.CSSProperties =>
 interface BottomSheetDragHandleProps {
   drag: BottomSheetDragHandlers;
   className?: string;
+  pillClassName?: string;
+  children?: React.ReactNode;
 }
 
-const BottomSheetDragHandle = memo(({ drag, className }: BottomSheetDragHandleProps) => (
-  <div
-    className={`flex h-6 touch-none items-center justify-center ${className ?? ''}`}
-    aria-hidden="true"
-    onPointerDown={drag.onPointerDown}
-    onPointerMove={drag.onPointerMove}
-    onPointerUp={drag.onPointerUp}
-    onPointerCancel={drag.onPointerCancel}
-  >
-    <span className="h-1 w-9 rounded-full bg-border-emphasis" />
-  </div>
-));
+const BottomSheetDragHandle = memo(
+  ({ drag, className, pillClassName, children }: BottomSheetDragHandleProps) => (
+    <div
+      className={`touch-none select-none ${className ?? ''}`}
+      onPointerDown={drag.onPointerDown}
+      onPointerMove={drag.onPointerMove}
+      onPointerUp={drag.onPointerUp}
+      onPointerCancel={drag.onPointerCancel}
+      onLostPointerCapture={drag.onLostPointerCapture}
+    >
+      <div
+        className={`flex h-6 items-center justify-center ${pillClassName ?? ''}`}
+        aria-hidden="true"
+      >
+        <span className="h-1 w-9 rounded-full bg-border-emphasis" />
+      </div>
+      {children}
+    </div>
+  ),
+);
 
 interface MobileDialogSheetProps {
   id: string;
@@ -330,23 +348,24 @@ const MobileDialogSheet = memo(
           style={getBottomSheetStyle(drag.dragOffset)}
           className="mobile-bottom-sheet mobile-sheet absolute inset-x-0 bottom-0 rounded-t-2xl border-t border-border bg-background px-4 pb-4 shadow-lg"
         >
-          <BottomSheetDragHandle drag={drag} />
-          <div className="flex items-center justify-between pb-3">
-            <div>
-              <h2 id={titleId} className="text-base font-semibold text-content-strong">
-                {title}
-              </h2>
-              <p className="text-xs text-content-muted">{description}</p>
+          <BottomSheetDragHandle drag={drag}>
+            <div className="flex items-center justify-between pb-3">
+              <div>
+                <h2 id={titleId} className="text-base font-semibold text-content-strong">
+                  {title}
+                </h2>
+                <p className="text-xs text-content-muted">{description}</p>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={`Close ${title.toLowerCase()}`}
+                className="dialog-close-button bg-surface"
+              >
+                <X size={18} />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={`Close ${title.toLowerCase()}`}
-              className="dialog-close-button bg-surface"
-            >
-              <X size={18} />
-            </button>
-          </div>
+          </BottomSheetDragHandle>
           {isOpen && feedback}
           {children}
         </div>
@@ -854,6 +873,9 @@ const App = () => {
   const lastSaved = useRef<EditorSnapshot>({ canvas, texts, lines, images });
 
   const stageRef = useRef<Konva.Stage | null>(null);
+  const artworkLayerRef = useRef<Konva.Layer | null>(null);
+  const controlsLayerRef = useRef<Konva.Layer | null>(null);
+  const isCoarsePointer = useIsCoarsePointer();
 
   // --- Image Handling Logic ---
 
@@ -1099,8 +1121,8 @@ const App = () => {
     if (!canvasArea || !canvas) return;
 
     const updateFitZoom = () => {
-      const horizontalPadding = window.innerWidth < 768 ? 88 : 96;
-      const verticalPadding = window.innerWidth < 768 ? 40 : 96;
+      const horizontalPadding = window.innerWidth < 768 ? 88 : 112;
+      const verticalPadding = window.innerWidth < 768 ? 96 : 112;
       const availableWidth = Math.max(canvasArea.clientWidth - horizontalPadding, MIN_CANVAS_SIZE);
       const availableHeight = Math.max(canvasArea.clientHeight - verticalPadding, MIN_CANVAS_SIZE);
       const nextFitZoom = Math.min(
@@ -2202,12 +2224,14 @@ const App = () => {
   const alignElementToCanvas = useCallback(
     (pos: AlignmentPosition) => {
       if (!canvas || !selectedId || selectedId === CANVAS_ID || !stageRef.current) return;
-      const node = stageRef.current.findOne(`#${selectedId}`);
+      const node =
+        artworkLayerRef.current?.findOne(`#${selectedId}`) ??
+        stageRef.current.findOne(`#${selectedId}`);
       if (node) {
         const isText = selectedId.startsWith('text-');
         const updates: { x?: number; y?: number; align?: string } = {};
         const padding = 20;
-        const bounds = node.getClientRect({ relativeTo: stageRef.current });
+        const bounds = node.getClientRect({ relativeTo: artworkLayerRef.current ?? undefined });
         const canvasW = canvas.width;
         const canvasH = canvas.height;
 
@@ -2245,7 +2269,9 @@ const App = () => {
   const handleRotationChange = useCallback(
     (newRotation: number) => {
       if (!stageRef.current || !selectedId) return;
-      const node = stageRef.current.findOne(`#${selectedId}`);
+      const node =
+        artworkLayerRef.current?.findOne(`#${selectedId}`) ??
+        stageRef.current.findOne(`#${selectedId}`);
       if (node) {
         const w = node.width();
         const h = node.height();
@@ -2281,7 +2307,10 @@ const App = () => {
     const cursor = brushCursorRef.current;
     if (!cursor || !(event.evt instanceof MouseEvent)) return;
 
-    const point = activeDrawStrokeRef.current?.filteredPoint ?? getCanvasPointerPosition(event);
+    const point =
+      activeDrawStrokeRef.current?.filteredPoint ??
+      artworkLayerRef.current?.getRelativePointerPosition() ??
+      null;
     if (!point) return;
 
     cursor.style.opacity = '1';
@@ -2319,8 +2348,9 @@ const App = () => {
     }
 
     if (tool === 'draw') {
-      const pos = getCanvasPointerPosition(event);
-      if (!pos) return;
+      const pos = artworkLayerRef.current?.getRelativePointerPosition() ?? null;
+      if (!pos || !canvas) return;
+      if (pos.x < 0 || pos.y < 0 || pos.x > canvas.width || pos.y > canvas.height) return;
       savePendingHistory();
       const lineId = `line-${crypto.randomUUID()}`;
       const stroke = createDrawStroke(
@@ -2348,7 +2378,7 @@ const App = () => {
       return;
     }
 
-    const point = getCanvasPointerPosition(event);
+    const point = artworkLayerRef.current?.getRelativePointerPosition() ?? null;
     if (!point) return;
 
     const next = appendDrawPoint(stroke, point);
@@ -2378,7 +2408,7 @@ const App = () => {
   };
 
   const handleMouseUp = (event: CanvasPointerEvent) => {
-    finishDrawing(getCanvasPointerPosition(event));
+    finishDrawing(artworkLayerRef.current?.getRelativePointerPosition() ?? null);
     updateBrushCursor(event);
   };
 
@@ -2394,6 +2424,10 @@ const App = () => {
       activeDrawStrokeRef.current = null;
     }
 
+    stageRef.current?.find('Transformer').forEach((node) => {
+      if (node instanceof Konva.Transformer) node.stopTransform();
+    });
+
     stageRef.current
       ?.find((node: Konva.Node) => node.isDragging())
       .forEach((node) => node.stopDrag());
@@ -2402,9 +2436,9 @@ const App = () => {
   const createSelectedElementPinchGesture = (
     initialDistance: number,
   ): ImagePinchGesture | TextPinchGesture | null => {
-    if (!selectedId || selectedId === CANVAS_ID) return null;
+    if (cropSession || !selectedId || selectedId === CANVAS_ID) return null;
 
-    const node = stageRef.current?.findOne(`#${selectedId}`);
+    const node = artworkLayerRef.current?.findOne(`#${selectedId}`);
     if (!node) return null;
 
     const width = node.width();
@@ -2478,9 +2512,10 @@ const App = () => {
     const targetId = event.target.id();
     const pinchStartedOnSelection =
       targetId === selectedId || event.target.getParent()?.className === 'Transformer';
-    const elementGesture = pinchStartedOnSelection
-      ? createSelectedElementPinchGesture(initialDistance)
-      : null;
+    const elementGesture =
+      !cropSession && pinchStartedOnSelection
+        ? createSelectedElementPinchGesture(initialDistance)
+        : null;
     if (elementGesture) {
       canvasPinchGestureRef.current = elementGesture;
       return;
@@ -2636,15 +2671,25 @@ const App = () => {
       setIsExportMenuOpen(false);
       void runWithFeedback(
         async () => {
-          const stage = stageRef.current;
-          if (!stage) throw new Error('There is no canvas to export.');
-          const transformers = stage.find('Transformer').filter((node) => node.visible());
+          const artworkLayer = artworkLayerRef.current;
+          if (!artworkLayer) throw new Error('There is no canvas to export.');
+          const previousPosition = artworkLayer.position();
+          const previousScale = artworkLayer.scale();
           let renderedCanvas: HTMLCanvasElement;
           try {
-            transformers.forEach((node) => node.hide());
-            renderedCanvas = stage.toCanvas({ pixelRatio: 2 });
+            artworkLayer.position({ x: 0, y: 0 });
+            artworkLayer.scale({ x: 1, y: 1 });
+            renderedCanvas = artworkLayer.toCanvas({
+              x: 0,
+              y: 0,
+              width: canvas.width,
+              height: canvas.height,
+              pixelRatio: 2,
+            });
           } finally {
-            transformers.forEach((node) => node.show());
+            artworkLayer.position(previousPosition);
+            artworkLayer.scale(previousScale);
+            artworkLayer.batchDraw();
           }
 
           if (format === 'clipboard') {
@@ -2714,6 +2759,30 @@ const App = () => {
   const cropSource = cropSession ? getCropSource(cropSession) : null;
   const cropAspectRatio =
     cropSession && cropSource ? getCropAspectRatio(cropSession.aspect, cropSource) : null;
+  const cropTargetImage =
+    cropSession?.kind === 'image'
+      ? images.find((candidate) => candidate.id === cropSession.targetId)
+      : undefined;
+  const cropProjection =
+    cropSession && cropSource
+      ? cropSession.kind === 'canvas'
+        ? createCanvasCropProjection(canvasZoom)
+        : cropTargetImage
+          ? createImageCropProjection(cropTargetImage, cropSource, canvasZoom)
+          : null
+      : null;
+  const stageMetrics = canvas
+    ? getStageViewportMetrics(canvas.width, canvas.height, canvasZoom)
+    : null;
+  const selectionTargetId =
+    selectedId && selectedId !== CANVAS_ID && tool === 'select' && !cropSession ? selectedId : null;
+  const selectionRefreshKey = stageMetrics
+    ? selectedText
+      ? `${stageMetrics.stageScale}:${stageMetrics.cssScale}:${stageMetrics.stageBleed}:${isCoarsePointer}:${selectedText.x}:${selectedText.y}:${selectedText.width ?? 'auto'}:${selectedText.fontSize}:${selectedText.strokeWidth}:${selectedText.rotation ?? 0}:${selectedText.text}:${selectedText.fontFamily}:${selectedText.fontWeight}:${selectedText.allCaps}`
+      : selectedImage
+        ? `${stageMetrics.stageScale}:${stageMetrics.cssScale}:${stageMetrics.stageBleed}:${isCoarsePointer}:${selectedImage.x}:${selectedImage.y}:${selectedImage.width}:${selectedImage.height}:${selectedImage.scaleX ?? 1}:${selectedImage.scaleY ?? 1}:${selectedImage.rotation ?? 0}:${selectedImage.crop.x}:${selectedImage.crop.y}:${selectedImage.crop.width}:${selectedImage.crop.height}`
+        : ''
+    : '';
   const mobileControlsTitle = cropSession
     ? cropSession.kind === 'canvas'
       ? 'Crop canvas'
@@ -3080,132 +3149,200 @@ const App = () => {
         </aside>
 
         {/* Canvas Area */}
-        <section
-          id="editor-workspace"
-          ref={canvasAreaRef}
-          tabIndex={-1}
-          aria-labelledby="editor-workspace-title"
-          className={`relative order-1 flex flex-1 overflow-auto bg-canvas md:order-2 md:p-8 ${canvas ? 'p-3' : 'items-start justify-center p-0 md:items-center'} ${isCanvasScrollable ? 'items-start justify-start' : canvas ? 'items-center justify-center' : ''}`}
-          onDragOver={handleDragOver}
-          onDrop={handleDrop}
-          onPointerDown={(event) => {
-            if (event.target === event.currentTarget) selectCanvas();
-          }}
-        >
-          <h2 id="editor-workspace-title" className="sr-only">
-            Meme editor workspace
-          </h2>
-          {!canvas ? (
-            <div className="flex min-h-full w-full max-w-xl flex-col items-center justify-center md:min-h-0">
-              <div className="flex w-full flex-col items-center justify-center px-4 py-8 text-center sm:px-6">
-                <h2 className="text-2xl font-semibold text-content-strong md:text-3xl">
-                  Make a meme
-                </h2>
-                <p className="mt-2 max-w-md text-sm leading-relaxed text-content-muted">
-                  Start from a template, upload an image, or begin with a blank canvas. Everything
-                  runs locally in your browser.
-                </p>
-                <div className="mt-6 flex w-full max-w-sm flex-col items-stretch justify-center gap-2 md:max-w-none md:flex-row md:items-center">
-                  <button
-                    type="button"
-                    onClick={() => setIsTemplateLibraryOpen(true)}
-                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-on-accent transition-colors hover:bg-accent-hover pointer-fine:min-h-10"
-                  >
-                    <TemplateLibraryIcon size={16} /> Browse templates
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => addImageInputRef.current?.click()}
-                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-4 text-sm font-medium text-content-strong transition-colors hover:bg-surface pointer-fine:min-h-10"
-                  >
-                    <ImageIcon size={16} /> Upload image
-                  </button>
-                  <button
-                    type="button"
-                    onClick={createBlankCanvas}
-                    className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-4 text-sm font-medium text-content-strong transition-colors hover:bg-surface pointer-fine:min-h-10"
-                  >
-                    <LayoutPanelTop size={16} /> Blank canvas
-                  </button>
-                </div>
-                <p className="mt-5 hidden text-xs text-content-subtle min-[375px]:block">
-                  You can also drop or paste an image. PNG, JPG, WEBP, and SVG are supported.
-                </p>
-                {canInstall && (
-                  <button
-                    type="button"
-                    onClick={() => void install()}
-                    className="mt-6 flex w-full max-w-sm items-center gap-3 rounded-lg border border-border p-3 text-left transition-colors hover:bg-surface"
-                  >
-                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-surface text-content-secondary">
-                      {installMode === 'ios-instructions' ? (
-                        <Share2 size={18} />
-                      ) : (
-                        <Smartphone size={18} />
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-medium text-content-strong">
-                        {installMode === 'ios-instructions'
-                          ? 'Add to Home Screen'
-                          : 'Install MemeSquid'}
-                      </span>
-                      <span className="mt-0.5 block text-xs text-content-muted">
-                        {installMode === 'ios-instructions'
-                          ? 'Open like an app and keep editing offline.'
-                          : 'Launch faster and work offline.'}
-                      </span>
-                    </span>
-                    <ChevronDown size={18} className="-rotate-90 text-content-subtle" />
-                  </button>
-                )}
-              </div>
+        <div className="relative order-1 flex min-h-0 min-w-0 flex-1 flex-col md:order-2">
+          {cropSession && (
+            <div className="z-30 flex shrink-0 justify-center border-b border-border bg-background/95 px-3 py-2">
+              <CropControlBar
+                ariaLabel={
+                  cropSession.kind === 'canvas' ? 'Canvas crop controls' : 'Image crop controls'
+                }
+                label={`${Math.round(cropSession.draft.width)} × ${Math.round(cropSession.draft.height)}`}
+                onApply={applyCrop}
+                onCancel={cancelCrop}
+                onReset={resetCrop}
+              />
             </div>
-          ) : (
-            <div
-              ref={canvasViewportRef}
-              role="region"
-              aria-label="Meme canvas editor"
-              aria-describedby="canvas-description"
-              className="canvas-gesture-surface relative leading-[0]"
-              style={{ width: canvas.width * canvasZoom, height: canvas.height * canvasZoom }}
-            >
-              <p id="canvas-description" className="sr-only">
-                {canvasDescription}
-              </p>
-              <div className="keyboard-layer-controls" role="group" aria-label="Canvas layers">
-                <span className="text-xs font-medium text-content">Select layer</span>
-                <button
-                  type="button"
-                  onClick={() => setSelectedId(CANVAS_ID)}
-                  aria-pressed={selectedId === CANVAS_ID}
-                >
-                  Canvas
-                </button>
-                {allElements.map((element, index) => (
-                  <button
-                    key={`keyboard-${element.id}`}
-                    type="button"
-                    onClick={() => setSelectedId(element.id)}
-                    aria-pressed={selectedId === element.id}
-                  >
-                    {element._itemType === 'text'
-                      ? `Text: ${element.text || 'empty text'}`
-                      : `Image ${allElements.slice(0, index + 1).filter((item) => item._itemType === 'image').length}`}
-                  </button>
-                ))}
+          )}
+          {!cropSession && !expansionDraft && selectedImage && tool === 'select' && (
+            <div className="z-30 flex shrink-0 justify-center border-b border-border bg-background/95 px-2 py-1.5 md:hidden">
+              <ImageContextualControls
+                image={selectedImage}
+                backgroundRemovalState={bgRemovalState}
+                onFlip={flipImage}
+                onCrop={beginImageCrop}
+                onRemoveBackground={requestBackgroundRemoval}
+                onRestoreBackground={restoreImageBackground}
+                onDelete={deleteElement}
+                onDownloadPng={exportBackgroundRemovedPng}
+              />
+            </div>
+          )}
+          <section
+            id="editor-workspace"
+            ref={canvasAreaRef}
+            tabIndex={-1}
+            aria-labelledby="editor-workspace-title"
+            className={`relative flex min-h-0 flex-1 bg-canvas ${
+              !canvas
+                ? 'items-start justify-center overflow-auto p-0 md:items-center md:p-8'
+                : isCanvasScrollable || expansionDraft
+                  ? `items-start justify-start overflow-auto p-14 ${expansionDraft ? 'pb-[52dvh] md:pb-14' : ''}`
+                  : 'items-center justify-center overflow-hidden p-3 md:p-8'
+            }`}
+            onDragOver={handleDragOver}
+            onDrop={handleDrop}
+            onPointerDown={(event) => {
+              if (event.target === event.currentTarget) selectCanvas();
+            }}
+          >
+            <h2 id="editor-workspace-title" className="sr-only">
+              Meme editor workspace
+            </h2>
+            {!canvas || !stageMetrics ? (
+              <div className="flex min-h-full w-full max-w-xl flex-col items-center justify-center md:min-h-0">
+                <div className="flex w-full flex-col items-center justify-center px-4 py-8 text-center sm:px-6">
+                  <h2 className="text-2xl font-semibold text-content-strong md:text-3xl">
+                    Make a meme
+                  </h2>
+                  <p className="mt-2 max-w-md text-sm leading-relaxed text-content-muted">
+                    Start from a template, upload an image, or begin with a blank canvas. Everything
+                    runs locally in your browser.
+                  </p>
+                  <div className="mt-6 flex w-full max-w-sm flex-col items-stretch justify-center gap-2 md:max-w-none md:flex-row md:items-center">
+                    <button
+                      type="button"
+                      onClick={() => setIsTemplateLibraryOpen(true)}
+                      className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-accent px-4 text-sm font-medium text-on-accent transition-colors hover:bg-accent-hover pointer-fine:min-h-10"
+                    >
+                      <TemplateLibraryIcon size={16} /> Browse templates
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addImageInputRef.current?.click()}
+                      className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-4 text-sm font-medium text-content-strong transition-colors hover:bg-surface pointer-fine:min-h-10"
+                    >
+                      <ImageIcon size={16} /> Upload image
+                    </button>
+                    <button
+                      type="button"
+                      onClick={createBlankCanvas}
+                      className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md border border-border-strong px-4 text-sm font-medium text-content-strong transition-colors hover:bg-surface pointer-fine:min-h-10"
+                    >
+                      <LayoutPanelTop size={16} /> Blank canvas
+                    </button>
+                  </div>
+                  <p className="mt-5 hidden text-xs text-content-subtle min-[375px]:block">
+                    You can also drop or paste an image. PNG, JPG, WEBP, and SVG are supported.
+                  </p>
+                  {canInstall && (
+                    <button
+                      type="button"
+                      onClick={() => void install()}
+                      className="mt-6 flex w-full max-w-sm items-center gap-3 rounded-lg border border-border p-3 text-left transition-colors hover:bg-surface"
+                    >
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-surface text-content-secondary">
+                        {installMode === 'ios-instructions' ? (
+                          <Share2 size={18} />
+                        ) : (
+                          <Smartphone size={18} />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-medium text-content-strong">
+                          {installMode === 'ios-instructions'
+                            ? 'Add to Home Screen'
+                            : 'Install MemeSquid'}
+                        </span>
+                        <span className="mt-0.5 block text-xs text-content-muted">
+                          {installMode === 'ios-instructions'
+                            ? 'Open like an app and keep editing offline.'
+                            : 'Launch faster and work offline.'}
+                        </span>
+                      </span>
+                      <ChevronDown size={18} className="-rotate-90 text-content-subtle" />
+                    </button>
+                  )}
+                </div>
               </div>
+            ) : (
               <div
-                className={`relative h-full w-full overflow-hidden shadow-lg ${canvas.fill.type === 'transparent' ? 'canvas-transparency-grid' : ''}`}
+                ref={canvasViewportRef}
+                role="region"
+                aria-label="Meme canvas editor"
+                aria-describedby="canvas-description"
+                className="canvas-gesture-surface relative shrink-0 leading-[0]"
+                style={{
+                  width: canvas.width * canvasZoom,
+                  height: canvas.height * canvasZoom,
+                  marginTop:
+                    expansionDraft?.side === 'top' ? expansionDraft.size * canvasZoom : undefined,
+                  marginRight:
+                    expansionDraft?.side === 'right' ? expansionDraft.size * canvasZoom : undefined,
+                  marginBottom:
+                    expansionDraft?.side === 'bottom'
+                      ? expansionDraft.size * canvasZoom
+                      : undefined,
+                  marginLeft:
+                    expansionDraft?.side === 'left' ? expansionDraft.size * canvasZoom : undefined,
+                }}
               >
+                <p id="canvas-description" className="sr-only">
+                  {canvasDescription}
+                </p>
+                <div className="keyboard-layer-controls" role="group" aria-label="Canvas layers">
+                  <span className="text-xs font-medium text-content">Select layer</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedId(CANVAS_ID)}
+                    aria-pressed={selectedId === CANVAS_ID}
+                  >
+                    Canvas
+                  </button>
+                  {allElements.map((element, index) => (
+                    <button
+                      key={`keyboard-${element.id}`}
+                      type="button"
+                      onClick={() => setSelectedId(element.id)}
+                      aria-pressed={selectedId === element.id}
+                    >
+                      {element._itemType === 'text'
+                        ? `Text: ${element.text || 'empty text'}`
+                        : `Image ${allElements.slice(0, index + 1).filter((item) => item._itemType === 'image').length}`}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-0 overflow-hidden shadow-lg ${canvas.fill.type === 'transparent' ? 'canvas-transparency-grid' : ''}`}
+                >
+                  {tool === 'draw' && (
+                    <div
+                      ref={brushCursorRef}
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-0 top-0 z-10 box-border overflow-hidden rounded-full border border-white opacity-0 shadow-[0_0_0_1px_rgba(0,0,0,0.85)] will-change-transform"
+                      style={{
+                        width: drawWidth * canvasZoom,
+                        height: drawWidth * canvasZoom,
+                      }}
+                    >
+                      <div
+                        className="h-full w-full opacity-20"
+                        style={{ backgroundColor: drawColor }}
+                      />
+                    </div>
+                  )}
+                </div>
                 <Stage
-                  width={canvas.width}
-                  height={canvas.height}
+                  width={stageMetrics.stageWidth}
+                  height={stageMetrics.stageHeight}
                   ref={stageRef}
                   style={{
+                    position: 'absolute',
+                    left: -STAGE_BLEED_CSS,
+                    top: -STAGE_BLEED_CSS,
                     cursor: tool === 'draw' ? 'none' : undefined,
                     touchAction: 'none',
-                    transform: `scale(${canvasZoom})`,
+                    transform: `scale(${stageMetrics.cssScale})`,
                     transformOrigin: 'top left',
                   }}
                   onMouseDown={handleMouseDown}
@@ -3219,137 +3356,138 @@ const App = () => {
                   onTouchCancel={handleCanvasTouchEnd}
                   onDblTap={handleCanvasDoubleTap}
                 >
-                  <Layer>
-                    <Rect
-                      id={CANVAS_ID}
-                      width={canvas.width}
-                      height={canvas.height}
-                      fill={canvas.fill.type === 'solid' ? canvas.fill.color : 'rgba(0,0,0,0)'}
-                    />
-                    {canvasLayers.map((element) => {
-                      if (element._itemType === 'line') {
-                        return element.points.length === 2 ? (
-                          <Circle
+                  <Layer
+                    ref={artworkLayerRef}
+                    x={stageMetrics.stageBleed}
+                    y={stageMetrics.stageBleed}
+                    scaleX={stageMetrics.stageScale}
+                    scaleY={stageMetrics.stageScale}
+                  >
+                    <Group clipX={0} clipY={0} clipWidth={canvas.width} clipHeight={canvas.height}>
+                      <Rect
+                        id={CANVAS_ID}
+                        width={canvas.width}
+                        height={canvas.height}
+                        fill={canvas.fill.type === 'solid' ? canvas.fill.color : 'rgba(0,0,0,0)'}
+                      />
+                      {canvasLayers.map((element) => {
+                        if (element._itemType === 'line') {
+                          return element.points.length === 2 ? (
+                            <Circle
+                              key={element.id}
+                              x={element.points[0]}
+                              y={element.points[1]}
+                              radius={element.strokeWidth / 2}
+                              fill={element.color}
+                              listening={false}
+                            />
+                          ) : (
+                            <KonvaLine
+                              key={element.id}
+                              points={element.points}
+                              stroke={element.color}
+                              strokeWidth={element.strokeWidth}
+                              tension={(element.smoothing / 100) * 0.4}
+                              lineCap="round"
+                              lineJoin="round"
+                              globalCompositeOperation="source-over"
+                              listening={false}
+                            />
+                          );
+                        }
+                        return element._itemType === 'image' ? (
+                          <ImageElementItem
                             key={element.id}
-                            x={element.points[0]}
-                            y={element.points[1]}
-                            radius={element.strokeWidth / 2}
-                            fill={element.color}
-                            listening={false}
+                            data={toKonvaElementData(element)}
+                            isSelected={element.id === selectedId && tool === 'select'}
+                            onSelect={(id: string) => {
+                              if (tool === 'select' && !cropSession) setSelectedId(id);
+                            }}
+                            onContextMenu={openLayerMenu}
+                            onChange={updateImage}
+                            tool={tool}
+                            onFlip={flipImage}
+                            onRemoveBackground={requestBackgroundRemoval}
+                            onRestoreBackground={restoreImageBackground}
+                            onDownloadPng={exportBackgroundRemovedPng}
+                            canvasWidth={canvas.width}
+                            canvasHeight={canvas.height}
+                            canvasZoom={canvasZoom}
+                            onDelete={deleteElement}
+                            backgroundRemovalState={bgRemovalState}
+                            cropDraft={
+                              cropSession?.kind === 'image' && cropSession.targetId === element.id
+                                ? cropSession.draft
+                                : null
+                            }
+                            onBeginCrop={beginImageCrop}
                           />
                         ) : (
-                          <KonvaLine
+                          <TextElementItem
                             key={element.id}
-                            points={element.points}
-                            stroke={element.color}
-                            strokeWidth={element.strokeWidth}
-                            tension={(element.smoothing / 100) * 0.4}
-                            lineCap="round"
-                            lineJoin="round"
-                            globalCompositeOperation="source-over"
-                            listening={false}
+                            data={toKonvaElementData(element)}
+                            isSelected={element.id === selectedId && tool === 'select'}
+                            onSelect={(id: string) => {
+                              if (tool === 'select' && !cropSession) setSelectedId(id);
+                            }}
+                            onEdit={editText}
+                            onContextMenu={openLayerMenu}
+                            onChange={updateText}
+                            tool={tool}
                           />
                         );
-                      }
-                      return element._itemType === 'image' ? (
-                        <ImageElementItem
-                          key={element.id}
-                          data={toKonvaElementData(element)}
-                          isSelected={element.id === selectedId && tool === 'select'}
-                          onSelect={(id: string) => {
-                            if (tool === 'select' && !cropSession) setSelectedId(id);
-                          }}
-                          onContextMenu={openLayerMenu}
-                          onChange={updateImage}
-                          tool={tool}
-                          onFlip={flipImage}
-                          onRemoveBackground={requestBackgroundRemoval}
-                          onRestoreBackground={restoreImageBackground}
-                          onDownloadPng={exportBackgroundRemovedPng}
-                          canvasZoom={canvasZoom}
-                          onDelete={deleteElement}
-                          backgroundRemovalState={bgRemovalState}
-                          cropAspectRatio={cropAspectRatio}
-                          cropDraft={
-                            cropSession?.kind === 'image' && cropSession.targetId === element.id
-                              ? cropSession.draft
-                              : null
-                          }
-                          onBeginCrop={beginImageCrop}
-                          onCropDraftChange={updateCropDraft}
-                          onApplyCrop={applyCrop}
-                          onCancelCrop={cancelCrop}
-                          onResetCrop={resetCrop}
-                        />
-                      ) : (
-                        <TextElementItem
-                          key={element.id}
-                          data={toKonvaElementData(element)}
-                          isSelected={element.id === selectedId && tool === 'select'}
-                          onSelect={(id: string) => {
-                            if (tool === 'select' && !cropSession) setSelectedId(id);
-                          }}
-                          onEdit={editText}
-                          onContextMenu={openLayerMenu}
-                          onChange={updateText}
-                          tool={tool}
-                        />
-                      );
-                    })}
-                    {cropSession?.kind === 'canvas' && (
-                      <CanvasCropOverlay
-                        canvas={canvas}
-                        draft={cropSession.draft}
-                        onChange={updateCropDraft}
-                        aspectRatio={cropAspectRatio}
+                      })}
+                    </Group>
+                  </Layer>
+                  <Layer ref={controlsLayerRef}>
+                    {selectionTargetId && (
+                      <SelectionTransformer
+                        targetId={selectionTargetId}
+                        isText={Boolean(selectedText)}
+                        isImage={Boolean(selectedImage)}
+                        refreshKey={selectionRefreshKey}
+                        artworkLayerRef={artworkLayerRef}
+                        stageMetrics={stageMetrics}
+                        canvasZoom={canvasZoom}
+                        isCoarsePointer={isCoarsePointer}
                       />
                     )}
                   </Layer>
                 </Stage>
-                {tool === 'draw' && (
-                  <div
-                    ref={brushCursorRef}
-                    aria-hidden="true"
-                    className="pointer-events-none absolute left-0 top-0 z-10 box-border overflow-hidden rounded-full border border-white opacity-0 shadow-[0_0_0_1px_rgba(0,0,0,0.85)] will-change-transform"
-                    style={{
-                      width: drawWidth * canvasZoom,
-                      height: drawWidth * canvasZoom,
+                {selectedId === CANVAS_ID &&
+                  tool === 'select' &&
+                  !expansionDraft &&
+                  !cropSession && <CanvasEdgeControls canvas={canvas} onAdd={openExpansion} />}
+                {cropSession && cropSource && cropProjection && (
+                  <CropOverlay
+                    kind={cropSession.kind}
+                    bounds={cropSource}
+                    draft={cropSession.draft}
+                    aspectRatio={cropAspectRatio}
+                    minimumSize={cropSession.kind === 'canvas' ? MIN_CANVAS_SIZE : 1}
+                    projection={cropProjection}
+                    canvasDisplaySize={{
+                      width: canvas.width * canvasZoom,
+                      height: canvas.height * canvasZoom,
                     }}
-                  >
-                    <div
-                      className="h-full w-full opacity-20"
-                      style={{ backgroundColor: drawColor }}
-                    />
-                  </div>
+                    onChange={updateCropDraft}
+                  />
+                )}
+                {expansionDraft && (
+                  <CanvasExpansionPreview
+                    canvas={canvas}
+                    zoom={canvasZoom}
+                    draft={expansionDraft}
+                    onChange={setExpansionDraft}
+                    onModeChange={setExpansionMode}
+                    onApply={applyExpansion}
+                    onCancel={cancelExpansion}
+                  />
                 )}
               </div>
-              {selectedId === CANVAS_ID && tool === 'select' && !expansionDraft && !cropSession && (
-                <CanvasEdgeControls canvas={canvas} onAdd={openExpansion} />
-              )}
-              {cropSession?.kind === 'canvas' && (
-                <CropControlBar
-                  ariaLabel="Canvas crop controls"
-                  label={`${Math.round(cropSession.draft.width)} × ${Math.round(cropSession.draft.height)}`}
-                  onApply={applyCrop}
-                  onCancel={cancelCrop}
-                  onReset={resetCrop}
-                  className="absolute left-1/2 top-3 z-30 -translate-x-1/2"
-                />
-              )}
-              {expansionDraft && (
-                <CanvasExpansionPreview
-                  canvas={canvas}
-                  zoom={canvasZoom}
-                  draft={expansionDraft}
-                  onChange={setExpansionDraft}
-                  onModeChange={setExpansionMode}
-                  onApply={applyExpansion}
-                  onCancel={cancelExpansion}
-                />
-              )}
-            </div>
-          )}
-        </section>
+            )}
+          </section>
+        </div>
 
         {canvas && !isMobilePropsOpen && (
           <>
@@ -3404,23 +3542,28 @@ const App = () => {
           style={getBottomSheetStyle(mobilePropsSheetDrag.dragOffset)}
           className="mobile-bottom-sheet properties-panel fixed inset-x-0 bottom-0 z-[60] order-3 flex max-h-[85dvh] w-full flex-col rounded-t-2xl border-t border-border bg-background shadow-lg md:static md:z-auto md:max-h-none md:w-80 md:rounded-none md:border-l md:border-t-0 md:shadow-none"
         >
-          <BottomSheetDragHandle drag={mobilePropsSheetDrag} className="shrink-0 md:hidden" />
-          <div className="flex items-center justify-between gap-2 border-b border-border px-4 pb-3 pt-1 md:h-12 md:py-0">
-            <h2 id="meme-controls-title" className="text-sm font-semibold text-content-strong">
-              {mobileControlsTitle}
-            </h2>
-            <button
-              aria-label="Close meme controls"
-              className="dialog-close-button md:hidden"
-              onClick={closeMobileProps}
-            >
-              <X size={20} />
-            </button>
-          </div>
+          <BottomSheetDragHandle
+            drag={mobilePropsSheetDrag}
+            className="shrink-0 md:touch-auto md:select-auto"
+            pillClassName="md:hidden"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-border px-4 pb-3 pt-1 md:h-12 md:py-0">
+              <h2 id="meme-controls-title" className="text-sm font-semibold text-content-strong">
+                {mobileControlsTitle}
+              </h2>
+              <button
+                aria-label="Close meme controls"
+                className="dialog-close-button md:hidden"
+                onClick={closeMobileProps}
+              >
+                <X size={20} />
+              </button>
+            </div>
+          </BottomSheetDragHandle>
 
           <div className="flex-1 overflow-y-auto p-4">
             {isMobilePropsOpen && feedbackNotice}
-            {canvas && !cropSession && (
+            {canvas && (
               <MobileCanvasZoomSettings
                 zoom={canvasZoom}
                 isFit={isFitZoom}
@@ -4330,7 +4473,7 @@ const MobileCanvasZoomSettings = memo(
           step="1"
           value={Math.round(zoom * 100)}
           onChange={(event) => onZoomChange(Number(event.target.value) / 100)}
-          className="block h-11 w-full accent-accent"
+          className="touch-slider block h-11 w-full touch-none accent-accent"
           aria-label="Canvas zoom percentage"
         />
         <div className="grid grid-cols-2 gap-2">
@@ -4460,136 +4603,85 @@ const CropControlBar = memo(
   ),
 );
 
-interface CanvasCropOverlayProps {
-  aspectRatio: number | null;
-  canvas: CanvasState;
-  draft: CropRect;
-  onChange: (crop: CropRect) => void;
+interface SelectionTransformerProps {
+  targetId: string;
+  isText: boolean;
+  isImage: boolean;
+  refreshKey: string;
+  artworkLayerRef: React.RefObject<Konva.Layer | null>;
+  stageMetrics: StageViewportMetrics;
+  canvasZoom: number;
+  isCoarsePointer: boolean;
 }
 
-const CanvasCropOverlay = memo(
-  ({ canvas, draft, onChange, aspectRatio }: CanvasCropOverlayProps) => {
-    const frameRef = useRef<Konva.Rect | null>(null);
+const SelectionTransformer = memo(
+  ({
+    targetId,
+    isText,
+    isImage,
+    refreshKey,
+    artworkLayerRef,
+    stageMetrics,
+    canvasZoom,
+    isCoarsePointer,
+  }: SelectionTransformerProps) => {
     const transformerRef = useRef<Konva.Transformer | null>(null);
     const themeColors = getEditorThemeColors();
-    useSelectedTransformer(true, frameRef, transformerRef);
+    const metrics = getTransformerHandleMetrics(stageMetrics.cssScale, isCoarsePointer, isText);
 
-    const commitFrame = useCallback(() => {
-      const frame = frameRef.current;
-      if (!frame) return;
+    useSelectedTransformer(
+      true,
+      targetId,
+      artworkLayerRef,
+      transformerRef,
+      refreshKey,
+      (node, transformer) => {
+        const rect = node.getClientRect({ skipTransform: true });
+        const displayWidth = rect.width * Math.abs(node.scaleX()) * canvasZoom;
+        const displayHeight = rect.height * Math.abs(node.scaleY()) * canvasZoom;
+        transformer.enabledAnchors(
+          getEnabledTransformerAnchors(displayWidth, displayHeight, isCoarsePointer),
+        );
+      },
+    );
 
-      const crop = fitCropToAspectRatio(
-        {
-          x: frame.x(),
-          y: frame.y(),
-          width: frame.width() * frame.scaleX(),
-          height: frame.height() * frame.scaleY(),
-        },
-        canvas,
-        aspectRatio,
-        MIN_CANVAS_SIZE,
-      );
-      frame.scaleX(1);
-      frame.scaleY(1);
-      if (crop) onChange(crop);
-    }, [canvas, onChange, aspectRatio]);
+    const anchorStyleFunc = useCallback(
+      (anchor: Konva.Rect) => {
+        anchor.hitStrokeWidth(metrics.hitStrokeWidth);
+        if (anchor.hasName('rotater')) anchor.cornerRadius(anchor.width() / 2);
+      },
+      [metrics.hitStrokeWidth],
+    );
 
-    const right = draft.x + draft.width;
-    const bottom = draft.y + draft.height;
+    const boundBoxFunc = useCallback(
+      (previousBox: TransformBox, nextBox: TransformBox): TransformBox => {
+        if (isImage) {
+          return constrainImageTransform(previousBox, nextBox, 5 * stageMetrics.stageScale);
+        }
+        return {
+          ...nextBox,
+          width: Math.max(30 * stageMetrics.stageScale, nextBox.width),
+        };
+      },
+      [isImage, stageMetrics.stageScale],
+    );
 
     return (
-      <React.Fragment>
-        <Rect
-          x={0}
-          y={0}
-          width={canvas.width}
-          height={draft.y}
-          fill={themeColors.canvasDim}
-          listening={false}
-        />
-        <Rect
-          x={0}
-          y={bottom}
-          width={canvas.width}
-          height={Math.max(0, canvas.height - bottom)}
-          fill={themeColors.canvasDim}
-          listening={false}
-        />
-        <Rect
-          x={0}
-          y={draft.y}
-          width={draft.x}
-          height={draft.height}
-          fill={themeColors.canvasDim}
-          listening={false}
-        />
-        <Rect
-          x={right}
-          y={draft.y}
-          width={Math.max(0, canvas.width - right)}
-          height={draft.height}
-          fill={themeColors.canvasDim}
-          listening={false}
-        />
-        <Rect
-          ref={frameRef}
-          x={draft.x}
-          y={draft.y}
-          width={draft.width}
-          height={draft.height}
-          fill="rgba(255,255,255,0.001)"
-          stroke={themeColors.accent}
-          strokeWidth={2}
-          draggable
-          dragBoundFunc={(position) => ({
-            x: Math.min(Math.max(0, position.x), canvas.width - draft.width),
-            y: Math.min(Math.max(0, position.y), canvas.height - draft.height),
-          })}
-          onDragMove={commitFrame}
-          onDragEnd={commitFrame}
-          onTransformEnd={commitFrame}
-        />
-        <Transformer
-          ref={transformerRef}
-          anchorSize={TRANSFORMER_ANCHOR_SIZE}
-          rotateEnabled={false}
-          flipEnabled={false}
-          ignoreStroke
-          keepRatio={aspectRatio !== null}
-          shiftBehavior="none"
-          enabledAnchors={aspectRatio !== null ? CROP_CORNER_ANCHORS : undefined}
-          borderStroke={themeColors.accent}
-          anchorStroke={themeColors.onAccent}
-          anchorFill={themeColors.accent}
-          boundBoxFunc={(previousBox, nextBox) => {
-            if (
-              Math.abs(nextBox.width) < MIN_CANVAS_SIZE ||
-              Math.abs(nextBox.height) < MIN_CANVAS_SIZE
-            ) {
-              return previousBox;
-            }
-            if (aspectRatio !== null) {
-              return nextBox.x < 0 ||
-                nextBox.y < 0 ||
-                nextBox.x + nextBox.width > canvas.width ||
-                nextBox.y + nextBox.height > canvas.height
-                ? previousBox
-                : nextBox;
-            }
-            const crop = clampCropRect(
-              {
-                x: nextBox.x,
-                y: nextBox.y,
-                width: nextBox.width,
-                height: nextBox.height,
-              },
-              canvas,
-              MIN_CANVAS_SIZE,
-            );
-            return { ...nextBox, ...crop, rotation: 0 };
-          }}
-        />
-      </React.Fragment>
+      <Transformer
+        ref={transformerRef}
+        anchorSize={metrics.anchorSize}
+        anchorCornerRadius={metrics.anchorCornerRadius}
+        anchorStrokeWidth={metrics.anchorStrokeWidth}
+        borderStrokeWidth={metrics.borderStrokeWidth}
+        rotateAnchorOffset={metrics.rotateAnchorOffset}
+        padding={metrics.padding}
+        borderStroke={themeColors.accent}
+        anchorStroke={themeColors.onAccent}
+        anchorFill={themeColors.accent}
+        anchorStyleFunc={anchorStyleFunc}
+        flipEnabled={isImage}
+        boundBoxFunc={boundBoxFunc}
+      />
     );
   },
 );
@@ -4692,15 +4784,17 @@ const CanvasExpansionPreview = memo(
             : { right: '100%', top: 0, width: sizeOnScreen, height: '100%' };
     const handleStyle: React.CSSProperties =
       draft.side === 'top'
-        ? { left: 0, top: 0, width: '100%', height: 12, cursor: 'ns-resize' }
+        ? { left: 0, top: -22, width: '100%', height: 44, cursor: 'ns-resize' }
         : draft.side === 'right'
-          ? { right: 0, top: 0, width: 12, height: '100%', cursor: 'ew-resize' }
+          ? { right: -22, top: 0, width: 44, height: '100%', cursor: 'ew-resize' }
           : draft.side === 'bottom'
-            ? { left: 0, bottom: 0, width: '100%', height: 12, cursor: 'ns-resize' }
-            : { left: 0, top: 0, width: 12, height: '100%', cursor: 'ew-resize' };
+            ? { left: 0, bottom: -22, width: '100%', height: 44, cursor: 'ns-resize' }
+            : { left: -22, top: 0, width: 44, height: '100%', cursor: 'ew-resize' };
 
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+      if (!event.isPrimary || (event.pointerType === 'mouse' && event.button !== 0)) return;
       event.stopPropagation();
+      event.preventDefault();
       event.currentTarget.setPointerCapture(event.pointerId);
       dragStart.current = {
         coordinate: isHorizontalAddition ? event.clientX : event.clientY,
@@ -4769,14 +4863,22 @@ const CanvasExpansionPreview = memo(
             aria-valuemax={maxAddition}
             aria-valuenow={Math.round(draft.size)}
             aria-valuetext={`${Math.round(draft.size)} pixels`}
-            className="pointer-events-auto absolute z-30 bg-accent-hover/70 hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-content-strong"
+            className="pointer-events-auto absolute z-30 flex touch-none items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-content-strong"
             style={handleStyle}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={finishDrag}
             onPointerCancel={finishDrag}
+            onLostPointerCapture={finishDrag}
             onKeyDown={handleResizeKeyDown}
-          />
+          >
+            <span
+              aria-hidden="true"
+              className={`rounded-full bg-accent-hover shadow-[0_0_0_2px_rgba(0,0,0,0.45)] ${
+                isHorizontalAddition ? 'h-14 w-1.5' : 'h-1.5 w-14'
+              }`}
+            />
+          </div>
         </div>
         <div
           ref={dialogRef}
@@ -4784,7 +4886,7 @@ const CanvasExpansionPreview = memo(
           aria-labelledby="canvas-expansion-title"
           aria-describedby="canvas-expansion-description"
           tabIndex={-1}
-          className="absolute left-1/2 top-1/2 z-40 w-[min(19rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-background p-4 text-left leading-normal shadow-lg"
+          className="fixed inset-x-0 bottom-0 z-[60] max-h-[50dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-background p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-left leading-normal shadow-lg md:absolute md:inset-auto md:left-1/2 md:top-1/2 md:z-40 md:max-h-none md:w-[min(19rem,calc(100vw-2rem))] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-xl md:border md:pb-4"
           onPointerDown={(event) => event.stopPropagation()}
         >
           <div className="flex items-start justify-between gap-3">
@@ -5000,65 +5102,51 @@ interface TextElementItemProps {
 const TextElementItem = memo(
   ({ data, isSelected, onSelect, onEdit, onContextMenu, onChange, tool }: TextElementItemProps) => {
     const shapeRef = useRef<Konva.Text | null>(null);
-    const trRef = useRef<Konva.Transformer | null>(null);
     const axisLockedDragHandlers = useAxisLockedDrag();
-    useSelectedTransformer(isSelected, shapeRef, trRef);
 
     return (
-      <React.Fragment>
-        <Text
-          ref={shapeRef}
-          {...data}
-          text={data.allCaps ? data.text.toUpperCase() : data.text}
-          fontStyle={data.fontWeight}
-          fillAfterStrokeEnabled
-          draggable={tool === 'select' && isSelected}
-          listening={tool === 'select'}
-          onClick={() => onSelect(data.id)}
-          onTap={() => onSelect(data.id)}
-          onDblClick={() => onEdit(data.id)}
-          onDblTap={(event) => {
-            event.cancelBubble = true;
-            event.evt.preventDefault();
-            onEdit(data.id);
-          }}
-          onContextMenu={(event) => onContextMenu(data.id, event)}
-          {...axisLockedDragHandlers}
-          onDragEnd={(event) => {
-            const node = event.target as Konva.Text;
-            onChange(data.id, {
-              x: round2(node.x()),
-              y: round2(node.y()),
-            });
-          }}
-          onTransformEnd={() => {
-            const node = shapeRef.current;
-            if (!node) return;
-            const scaleX = node.scaleX();
-            const scaleY = node.scaleY();
-            node.scaleX(1);
-            node.scaleY(1);
-            onChange(data.id, {
-              x: round2(node.x()),
-              y: round2(node.y()),
-              fontSize: round2(Math.max(5, node.fontSize() * scaleY)),
-              width: round2(node.width() * scaleX),
-              strokeWidth: round2(node.strokeWidth() * scaleY),
-              rotation: round2(node.rotation()),
-            });
-          }}
-        />
-        {isSelected && (
-          <Transformer
-            ref={trRef}
-            anchorSize={TRANSFORMER_ANCHOR_SIZE}
-            boundBoxFunc={(_oldBox, newBox) => {
-              newBox.width = Math.max(30, newBox.width);
-              return newBox;
-            }}
-          />
-        )}
-      </React.Fragment>
+      <Text
+        ref={shapeRef}
+        {...data}
+        text={data.allCaps ? data.text.toUpperCase() : data.text}
+        fontStyle={data.fontWeight}
+        fillAfterStrokeEnabled
+        draggable={tool === 'select' && isSelected}
+        listening={tool === 'select'}
+        onClick={() => onSelect(data.id)}
+        onTap={() => onSelect(data.id)}
+        onDblClick={() => onEdit(data.id)}
+        onDblTap={(event) => {
+          event.cancelBubble = true;
+          event.evt.preventDefault();
+          onEdit(data.id);
+        }}
+        onContextMenu={(event) => onContextMenu(data.id, event)}
+        {...axisLockedDragHandlers}
+        onDragEnd={(event) => {
+          const node = event.target as Konva.Text;
+          onChange(data.id, {
+            x: round2(node.x()),
+            y: round2(node.y()),
+          });
+        }}
+        onTransformEnd={() => {
+          const node = shapeRef.current;
+          if (!node) return;
+          const scaleX = node.scaleX();
+          const scaleY = node.scaleY();
+          node.scaleX(1);
+          node.scaleY(1);
+          onChange(data.id, {
+            x: round2(node.x()),
+            y: round2(node.y()),
+            fontSize: round2(Math.max(5, node.fontSize() * scaleY)),
+            width: round2(node.width() * scaleX),
+            strokeWidth: round2(node.strokeWidth() * scaleY),
+            rotation: round2(node.rotation()),
+          });
+        }}
+      />
     );
   },
 );
@@ -5188,8 +5276,7 @@ const ImageContextualControls = memo(
         aria-label="Selected image actions"
         onPointerDown={(event) => event.stopPropagation()}
         onClick={(event) => event.stopPropagation()}
-        style={{ maxWidth: 'inherit' }}
-        className="flex w-max flex-wrap items-center justify-center gap-1 rounded-xl border border-border bg-background p-1.5 text-content-strong shadow-lg"
+        className="flex w-max max-w-full flex-wrap items-center justify-center gap-1 rounded-xl border border-border bg-background p-1.5 text-content-strong shadow-lg"
       >
         <BackgroundRemovalButton
           image={image}
@@ -5236,6 +5323,8 @@ const ImageContextualControls = memo(
 );
 
 interface ImageElementItemProps extends Omit<ImageContextualControlsProps, 'image' | 'onCrop'> {
+  canvasWidth: number;
+  canvasHeight: number;
   canvasZoom: number;
   data: ImageElement;
   isSelected: boolean;
@@ -5244,12 +5333,7 @@ interface ImageElementItemProps extends Omit<ImageContextualControlsProps, 'imag
   onChange: (id: string, attrs: ItemPatch<ImageElement>) => void;
   tool: EditorTool;
   cropDraft: CropRect | null;
-  cropAspectRatio: number | null;
   onBeginCrop: (id: string) => void;
-  onCropDraftChange: (crop: CropRect) => void;
-  onApplyCrop: () => void;
-  onCancelCrop: () => void;
-  onResetCrop: () => void;
 }
 
 const ImageElementItem = memo(
@@ -5265,23 +5349,15 @@ const ImageElementItem = memo(
     onRestoreBackground,
     onDelete,
     onDownloadPng,
+    canvasWidth,
+    canvasHeight,
     canvasZoom,
     backgroundRemovalState,
     cropDraft,
-    cropAspectRatio,
     onBeginCrop,
-    onCropDraftChange,
-    onApplyCrop,
-    onCancelCrop,
-    onResetCrop,
   }: ImageElementItemProps) => {
     const shapeRef = useRef<Konva.Image | null>(null);
-    const trRef = useRef<Konva.Transformer | null>(null);
-    const fullImageRef = useRef<Konva.Image | null>(null);
-    const cropFrameRef = useRef<Konva.Rect | null>(null);
-    const cropTransformerRef = useRef<Konva.Transformer | null>(null);
     const htmlDivRef = useRef<HTMLDivElement | null>(null);
-    const themeColors = getEditorThemeColors();
     const imageNodeData = getImageNodeData(data);
     const crop = data.crop;
     const sourceSize = useMemo(() => getImageSourceSize(data.image), [data.image]);
@@ -5292,12 +5368,12 @@ const ImageElementItem = memo(
     const updateHtmlPos = useCallback(() => {
       const node = shapeRef.current;
       const toolbar = htmlDivRef.current;
-      const stage = node?.getStage();
-      if (!node || !toolbar || !stage) return;
+      const layer = node?.getLayer();
+      if (!node || !toolbar || !layer) return;
 
-      const bounds = node.getClientRect({ relativeTo: stage });
-      const visibleWidth = stage.width() * canvasZoom;
-      const visibleHeight = stage.height() * canvasZoom;
+      const bounds = node.getClientRect({ relativeTo: layer });
+      const visibleWidth = canvasWidth * canvasZoom;
+      const visibleHeight = canvasHeight * canvasZoom;
       // Measure after wrapping; controls retain their normal touch size at every zoom.
       toolbar.style.maxWidth = `${Math.max(visibleWidth - 16, 0)}px`;
       toolbar.style.maxHeight = `${Math.max(visibleHeight - 16, 0)}px`;
@@ -5312,7 +5388,7 @@ const ImageElementItem = memo(
         { width: visibleWidth, height: visibleHeight },
       );
       toolbar.style.transform = `translate(${position.x / canvasZoom}px, ${position.y / canvasZoom}px) scale(${1 / canvasZoom})`;
-    }, [canvasZoom]);
+    }, [canvasHeight, canvasWidth, canvasZoom]);
 
     const setHtmlDivRef = useCallback(
       (node: HTMLDivElement | null) => {
@@ -5322,11 +5398,8 @@ const ImageElementItem = memo(
       [updateHtmlPos],
     );
 
-    useSelectedTransformer(isSelected && !cropDraft, shapeRef, trRef, updateHtmlPos);
-    useSelectedTransformer(Boolean(cropDraft), cropFrameRef, cropTransformerRef, updateHtmlPos);
-
     useEffect(() => {
-      if (isSelected) updateHtmlPos();
+      if (isSelected && tool === 'select' && !cropDraft) updateHtmlPos();
     }, [
       backgroundRemovalState,
       cropDraft,
@@ -5339,61 +5412,17 @@ const ImageElementItem = memo(
       data.rotation,
       data.bgRemoved,
       isSelected,
+      tool,
       updateHtmlPos,
     ]);
 
     const axisLockedDragHandlers = useAxisLockedDrag(updateHtmlPos);
-
-    const commitCropFrame = useCallback(() => {
-      const fullImage = fullImageRef.current;
-      const frame = cropFrameRef.current;
-      if (!fullImage || !frame) return;
-
-      const inverseFullTransform = fullImage.getAbsoluteTransform().copy().invert();
-      const frameTransform = frame.getAbsoluteTransform();
-      const frameCorners = [
-        { x: 0, y: 0 },
-        { x: frame.width(), y: 0 },
-        { x: 0, y: frame.height() },
-        { x: frame.width(), y: frame.height() },
-      ].map((point) => inverseFullTransform.point(frameTransform.point(point)));
-      const localLeft = Math.min(...frameCorners.map((point) => point.x));
-      const localTop = Math.min(...frameCorners.map((point) => point.y));
-      const localRight = Math.max(...frameCorners.map((point) => point.x));
-      const localBottom = Math.max(...frameCorners.map((point) => point.y));
-      const sourcePerLocalX = sourceSize.width / fullImage.width();
-      const sourcePerLocalY = sourceSize.height / fullImage.height();
-
-      const fitted = fitCropToAspectRatio(
-        {
-          x: localLeft * sourcePerLocalX,
-          y: localTop * sourcePerLocalY,
-          width: (localRight - localLeft) * sourcePerLocalX,
-          height: (localBottom - localTop) * sourcePerLocalY,
-        },
-        sourceSize,
-        cropAspectRatio,
-      );
-      if (!fitted) return;
-      const preview = applyImageCrop(data, fitted);
-      frame.setAttrs({
-        x: preview.x,
-        y: preview.y,
-        width: preview.width,
-        height: preview.height,
-        scaleX: preview.scaleX ?? 1,
-        scaleY: preview.scaleY ?? 1,
-        rotation: preview.rotation ?? 0,
-      });
-      onCropDraftChange(fitted);
-    }, [onCropDraftChange, sourceSize, cropAspectRatio, data]);
 
     return (
       <React.Fragment>
         {cropDraft && fullPreview && draftPreview ? (
           <React.Fragment>
             <KonvaImage
-              ref={fullImageRef}
               {...imageNodeData}
               x={fullPreview.x}
               y={fullPreview.y}
@@ -5418,42 +5447,6 @@ const ImageElementItem = memo(
               cropWidth={cropDraft.width}
               cropHeight={cropDraft.height}
               listening={false}
-            />
-            <Rect
-              ref={cropFrameRef}
-              x={draftPreview.x}
-              y={draftPreview.y}
-              width={draftPreview.width}
-              height={draftPreview.height}
-              scaleX={draftPreview.scaleX}
-              scaleY={draftPreview.scaleY}
-              rotation={draftPreview.rotation}
-              fill="rgba(255,255,255,0.001)"
-              stroke={themeColors.accent}
-              strokeWidth={2}
-              draggable
-              onDragMove={commitCropFrame}
-              onDragEnd={commitCropFrame}
-              onTransform={updateHtmlPos}
-              onTransformEnd={commitCropFrame}
-            />
-            <Transformer
-              ref={cropTransformerRef}
-              anchorSize={TRANSFORMER_ANCHOR_SIZE}
-              rotateEnabled={false}
-              flipEnabled={false}
-              ignoreStroke
-              keepRatio={cropAspectRatio !== null}
-              shiftBehavior="none"
-              enabledAnchors={cropAspectRatio !== null ? CROP_CORNER_ANCHORS : undefined}
-              borderStroke={themeColors.accent}
-              anchorStroke={themeColors.onAccent}
-              anchorFill={themeColors.accent}
-              boundBoxFunc={(previousBox, nextBox) =>
-                Math.abs(nextBox.width) < 12 || Math.abs(nextBox.height) < 12
-                  ? previousBox
-                  : nextBox
-              }
             />
           </React.Fragment>
         ) : (
@@ -5488,41 +5481,23 @@ const ImageElementItem = memo(
             }}
           />
         )}
-        {isSelected && !cropDraft && (
-          <Transformer
-            ref={trRef}
-            anchorSize={TRANSFORMER_ANCHOR_SIZE}
-            flipEnabled
-            boundBoxFunc={constrainImageTransform}
-          />
-        )}
-        {isSelected && tool === 'select' && (
-          <Html>
+        {isSelected && tool === 'select' && !cropDraft && (
+          <Html divProps={{ style: { pointerEvents: 'none' } }}>
             <div
               ref={setHtmlDivRef}
               style={{ position: 'absolute', top: 0, left: 0, transformOrigin: 'top left' }}
-              className="flex w-max items-start overflow-auto rounded-xl leading-normal"
+              className="pointer-events-auto hidden w-max items-start overflow-auto rounded-xl leading-normal md:flex"
             >
-              {cropDraft ? (
-                <CropControlBar
-                  ariaLabel="Image crop controls"
-                  label={`${Math.round(cropDraft.width)} × ${Math.round(cropDraft.height)}`}
-                  onApply={onApplyCrop}
-                  onCancel={onCancelCrop}
-                  onReset={onResetCrop}
-                />
-              ) : (
-                <ImageContextualControls
-                  image={data}
-                  backgroundRemovalState={backgroundRemovalState}
-                  onFlip={onFlip}
-                  onCrop={onBeginCrop}
-                  onRemoveBackground={onRemoveBackground}
-                  onRestoreBackground={onRestoreBackground}
-                  onDelete={onDelete}
-                  onDownloadPng={onDownloadPng}
-                />
-              )}
+              <ImageContextualControls
+                image={data}
+                backgroundRemovalState={backgroundRemovalState}
+                onFlip={onFlip}
+                onCrop={onBeginCrop}
+                onRemoveBackground={onRemoveBackground}
+                onRestoreBackground={onRestoreBackground}
+                onDelete={onDelete}
+                onDownloadPng={onDownloadPng}
+              />
             </div>
           </Html>
         )}

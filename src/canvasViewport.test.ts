@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   clampZoom,
+  getEnabledTransformerAnchors,
   getImageActionsPosition,
   getLogicalPointAtClientPosition,
   getPinchZoom,
   getPointCenter,
   getPointDistance,
   getScrollDeltaForLogicalPoint,
+  getStageViewportMetrics,
+  getTransformerHandleMetrics,
+  STAGE_BLEED_CSS,
 } from './canvasViewport';
 
 void test('image actions prefer space below the image, then above it', () => {
@@ -79,4 +83,56 @@ void test('focal point scroll delta keeps the same canvas point under the gestur
     1,
   );
   assert.deepEqual(delta, { x: 40, y: 40 });
+});
+
+void test('stage viewport metrics keep bleed constant in CSS pixels across zoom levels', () => {
+  const zoomedOut = getStageViewportMetrics(1080, 1080, 0.25);
+  assert.equal(zoomedOut.stageScale, 0.25);
+  assert.equal(zoomedOut.cssScale, 1);
+  assert.equal(zoomedOut.stageBleed, STAGE_BLEED_CSS);
+  assert.equal(zoomedOut.stageWidth, 1080 * 0.25 + STAGE_BLEED_CSS * 2);
+  assert.equal(zoomedOut.stageHeight, 1080 * 0.25 + STAGE_BLEED_CSS * 2);
+
+  const zoomedIn = getStageViewportMetrics(1080, 1080, 2);
+  assert.equal(zoomedIn.stageScale, 1);
+  assert.equal(zoomedIn.cssScale, 2);
+  assert.equal(zoomedIn.stageBleed, STAGE_BLEED_CSS / 2);
+  assert.equal(zoomedIn.stageWidth, 1080 + STAGE_BLEED_CSS);
+  assert.equal(zoomedIn.stageHeight, 1080 + STAGE_BLEED_CSS);
+});
+
+void test('transformer handle metrics maintain 44px touch targets across zoom and pointer type', () => {
+  const touchText = getTransformerHandleMetrics(1, true, true);
+  assert.equal(touchText.anchorSize, 18);
+  assert.equal(touchText.hitStrokeWidth, 26);
+  assert.equal(touchText.anchorSize + touchText.hitStrokeWidth, 44);
+  assert.equal(touchText.padding, 8);
+
+  const zoomedInTouch = getTransformerHandleMetrics(2, true, false);
+  assert.equal((zoomedInTouch.anchorSize + zoomedInTouch.hitStrokeWidth) * 2, 44);
+  assert.equal(zoomedInTouch.padding, 0);
+
+  const fineMouse = getTransformerHandleMetrics(1, false, true);
+  assert.equal(fineMouse.anchorSize, 10);
+  assert.equal(fineMouse.hitStrokeWidth, 8);
+  assert.equal(fineMouse.padding, 0);
+});
+
+void test('enabled transformer anchors drop crowded side handles on small touch elements', () => {
+  assert.equal(getEnabledTransformerAnchors(40, 20, false).length, 8);
+  assert.deepEqual(getEnabledTransformerAnchors(80, 40, true), [
+    'top-left',
+    'top-right',
+    'bottom-right',
+    'bottom-left',
+  ]);
+  assert.deepEqual(getEnabledTransformerAnchors(120, 40, true), [
+    'top-left',
+    'top-center',
+    'top-right',
+    'bottom-right',
+    'bottom-center',
+    'bottom-left',
+  ]);
+  assert.equal(getEnabledTransformerAnchors(140, 120, true).length, 8);
 });

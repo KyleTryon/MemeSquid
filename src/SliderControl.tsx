@@ -147,7 +147,7 @@ export const SliderControl = ({
           aria-label={`Adjust ${label.toLowerCase()}`}
           aria-describedby={descriptionId}
           aria-valuetext={`${Math.round(value)} ${unitLabel}`}
-          className="block h-11 min-w-0 flex-1 touch-none accent-accent md:pointer-fine:h-6"
+          className="touch-slider block h-11 min-w-0 flex-1 touch-none accent-accent md:pointer-fine:h-6"
         />
         {preview}
       </div>
