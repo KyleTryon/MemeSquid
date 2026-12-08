@@ -14,6 +14,7 @@ export interface TextElement {
   align: string;
   width?: number;
   rotation?: number;
+  opacity?: number;
   shadowColor?: string;
   shadowBlur?: number;
   shadowOffsetX?: number;
@@ -54,6 +55,7 @@ interface BaseImageElement {
 export interface ImageElement extends BaseImageElement {
   type: 'image';
   rotation?: number;
+  opacity?: number;
   zIndex?: number;
 }
 
@@ -63,6 +65,7 @@ export interface LineElement {
   points: number[];
   color: string;
   strokeWidth: number;
+  opacity?: number;
   smoothing: number;
   zIndex?: number;
 }
