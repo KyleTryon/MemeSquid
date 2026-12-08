@@ -708,6 +708,7 @@ const App = () => {
   const [tool, setTool] = useState<EditorTool>('select');
   const [drawColor, setDrawColor] = useState('#ff0000');
   const [drawWidth, setDrawWidth] = useState(5);
+  const [drawOpacity, setDrawOpacity] = useState(100);
   const [drawSmoothing, setDrawSmoothing] = useState(50);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
   const [isStartOverOpen, setIsStartOverOpen] = useState(false);
@@ -2359,6 +2360,7 @@ const App = () => {
           type: 'line',
           color: drawColor,
           strokeWidth: drawWidth,
+          opacity: drawOpacity / 100,
           smoothing: drawSmoothing,
           zIndex: Date.now(),
         },
@@ -3379,6 +3381,7 @@ const App = () => {
                               y={element.points[1]}
                               radius={element.strokeWidth / 2}
                               fill={element.color}
+                              opacity={element.opacity}
                               listening={false}
                             />
                           ) : (
@@ -3387,6 +3390,7 @@ const App = () => {
                               points={element.points}
                               stroke={element.color}
                               strokeWidth={element.strokeWidth}
+                              opacity={element.opacity}
                               tension={(element.smoothing / 100) * 0.4}
                               lineCap="round"
                               lineJoin="round"
@@ -3618,10 +3622,20 @@ const App = () => {
                               width: `${Math.min(drawWidth, 38)}px`,
                               height: `${Math.min(drawWidth, 38)}px`,
                               backgroundColor: drawColor,
+                              opacity: drawOpacity / 100,
                             }}
                           />
                         </div>
                       }
+                    />
+                    <SliderControl
+                      id="brush-opacity"
+                      label="Brush opacity"
+                      unit="%"
+                      min={0}
+                      max={100}
+                      value={drawOpacity}
+                      onChange={setDrawOpacity}
                     />
                     <div className="space-y-1.5">
                       <SliderControl
@@ -3750,6 +3764,19 @@ const App = () => {
                 <div className="space-y-3">
                   <h3 className="section-title">Appearance</h3>
                   <div className="space-y-3">
+                    <SliderControl
+                      id="text-opacity"
+                      label="Text opacity"
+                      unit="%"
+                      min={0}
+                      max={100}
+                      value={Math.round((selectedText.opacity ?? 1) * 100)}
+                      onChange={(opacity) =>
+                        updateText(selectedText.id, { opacity: opacity / 100 })
+                      }
+                      onAdjustmentStart={beginPropertyAdjustment}
+                      onAdjustmentEnd={endPropertyAdjustment}
+                    />
                     <div className="space-y-1.5">
                       <label htmlFor="text-fill-color" className="field-label">
                         Text color
@@ -3923,6 +3950,22 @@ const App = () => {
               </div>
             ) : selectedImage ? (
               <div key={selectedImage.id} className="space-y-6">
+                <div className="space-y-3">
+                  <h3 className="section-title">Appearance</h3>
+                  <SliderControl
+                    id="image-opacity"
+                    label="Image opacity"
+                    unit="%"
+                    min={0}
+                    max={100}
+                    value={Math.round((selectedImage.opacity ?? 1) * 100)}
+                    onChange={(opacity) =>
+                      updateImage(selectedImage.id, { opacity: opacity / 100 })
+                    }
+                    onAdjustmentStart={beginPropertyAdjustment}
+                    onAdjustmentEnd={endPropertyAdjustment}
+                  />
+                </div>
                 {/* Layout Section */}
                 <div className="space-y-3">
                   <h3 className="section-title">Layout</h3>
@@ -5453,6 +5496,7 @@ const ImageElementItem = memo(
           <KonvaImage
             ref={shapeRef}
             {...imageNodeData}
+            opacity={data.opacity}
             cropX={crop.x}
             cropY={crop.y}
             cropWidth={crop.width}

@@ -20,6 +20,7 @@ const textElementSchema: z.ZodType<TextElement> = z.strictObject({
   align: z.string(),
   width: z.number().optional(),
   rotation: z.number().optional(),
+  opacity: z.number().min(0).max(1).optional(),
   shadowColor: z.string().optional(),
   shadowBlur: z.number().optional(),
   shadowOffsetX: z.number().optional(),

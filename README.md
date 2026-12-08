@@ -16,7 +16,7 @@ The free, local-first meme editor behind [memesquid.com](https://memesquid.com).
 - **Text Editing:** Add multiple text layers, drag or resize them, and customize their appearance. Double-click or double-tap a caption to focus its text field; new captions start with their placeholder text selected so you can type immediately.
 - **Properties Panel:**
   - **Typography:** Change font family, size, and alignment.
-  - **Sliders and exact values:** Adjust font size, outline width, shadow blur, opacity, and rotation with live sliders or numeric fields. Each property-slider drag is one undo step; larger typed sizes expand the size sliders' ranges.
+  - **Sliders and exact values:** Adjust text and image opacity, brush opacity for new strokes, font size, outline width, shadow blur and opacity, and rotation with sliders or numeric fields. Each layer property-slider drag is one undo step; larger typed sizes expand the size sliders' ranges.
   - **Colors:** Customize fill and stroke (outline) colors.
   - **Shadows:** Expand Shadow to adjust color, blur, opacity (shown as a percentage), and X/Y offsets.
   - **Layout:** Fine-tune X/Y coordinates precisely.
