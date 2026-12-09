@@ -49,6 +49,8 @@ import {
   Bold,
   CaseUpper,
   Layers3,
+  Group as GroupIcon,
+  Ungroup,
 } from 'lucide-react';
 import {
   type TextElement,
@@ -97,6 +99,13 @@ import {
   sortLayers,
   type LayerOrderAction,
 } from './layerOrder';
+import {
+  getGroupedOrder,
+  getObjectLayers,
+  layerMemberIds,
+  groupObjects,
+  ungroupObjects,
+} from './objectGroups';
 import { LayerContextMenu, type LayerContextMenuState } from './LayerContextMenu';
 import {
   TEXT_ELEMENT_CLIPBOARD_TYPE,
@@ -139,10 +148,10 @@ const getFlippedImage = (image: ImageElement, axis: TransformAxis): ImageElement
   };
 };
 
-const toKonvaElementData = <T extends object>(element: T): Omit<T, 'zIndex' | '_itemType'> => {
+const toKonvaElementData = <T extends object>(element: T): Omit<T, 'zIndex' | 'groupId'> => {
   const data = { ...element };
   Reflect.deleteProperty(data, 'zIndex');
-  Reflect.deleteProperty(data, '_itemType');
+  Reflect.deleteProperty(data, 'groupId');
   return data;
 };
 
@@ -696,7 +705,61 @@ const App = () => {
   const [images, setImages] = useState<ImageElement[]>([]);
   const [texts, setTexts] = useState<TextElement[]>([]);
   const [lines, setLines] = useState<LineElement[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<string[]>([]);
+  const [multiSelect, setMultiSelect] = useState(false);
+  const setSelectedId = useCallback((id: string | null) => {
+    setSelection(id ? [id] : []);
+    setMultiSelect(false);
+  }, []);
+  const canvasLayers = useMemo(
+    () => sortLayers([...images, ...texts, ...lines]),
+    [images, texts, lines],
+  );
+  const layerUnits = useMemo(() => getObjectLayers(canvasLayers), [canvasLayers]);
+  const allElements = useMemo(
+    () => layerUnits.filter((layer) => layer.type !== 'line'),
+    [layerUnits],
+  );
+  const selectedUnits = useMemo(() => {
+    const ids = new Set(selection);
+    return allElements.filter((layer) => layerMemberIds(layer).some((id) => ids.has(id)));
+  }, [selection, allElements]);
+  const selectedMembers = useMemo(() => selectedUnits.flatMap(layerMemberIds), [selectedUnits]);
+  const selectedId = selection.includes(CANVAS_ID)
+    ? CANVAS_ID
+    : selectedUnits.length === 1
+      ? selectedUnits[0].id
+      : null;
+  const selectedGroup =
+    selectedUnits.length === 1 && selectedUnits[0].type === 'group' ? selectedUnits[0] : null;
+
+  const layerById = useMemo(() => {
+    const result = new Map<string, (typeof allElements)[number]>();
+    for (const unit of allElements) {
+      result.set(unit.id, unit);
+      if (unit.type === 'group') {
+        for (const member of unit.members) result.set(member.id, unit);
+      }
+    }
+    return result;
+  }, [allElements]);
+
+  const selectLayer = (id: string, additive: boolean) => {
+    const unit = layerById.get(id);
+    if (!unit) return;
+    const members = layerMemberIds(unit);
+    if (!additive) {
+      setSelectedId(members[0]);
+      return;
+    }
+    const current = new Set(selectedMembers);
+    const remove = current.has(members[0]);
+    for (const member of members) {
+      if (remove) current.delete(member);
+      else current.add(member);
+    }
+    setSelection([...current]);
+  };
   const [canvasResizeAnchor, setCanvasResizeAnchor] = useState<CanvasAnchor>('tl');
   const [expansionDraft, setExpansionDraft] = useState<ExpansionDraft | null>(null);
   const [cropSession, setCropSession] = useState<CropSession | null>(null);
@@ -766,7 +829,10 @@ const App = () => {
     const side = expansionSideRef.current;
     setExpansionDraft(null);
     window.requestAnimationFrame(() => {
-      if (side) document.querySelector<HTMLElement>(`[data-canvas-edge="${side}"]`)?.focus();
+      const controls = document.querySelectorAll<HTMLElement>(`[data-canvas-edge="${side}"]`);
+      Array.from(controls)
+        .find((control) => control.checkVisibility())
+        ?.focus({ preventScroll: true });
     });
   }, []);
   const aboutDialogRef = useDialogFocus(isAboutOpen, closeAbout);
@@ -979,7 +1045,7 @@ const App = () => {
 
       setTool('select');
     },
-    [canvas],
+    [setSelectedId, canvas],
   );
 
   const loadImageFile = useCallback(
@@ -1082,7 +1148,7 @@ const App = () => {
     setIsMobileAddOpen(false);
     pendingBgRemovalRef.current = null;
     setBgRemovalState({ status: 'idle' });
-  }, [canvas]);
+  }, [setSelectedId, canvas]);
 
   const onFileUpload = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1588,33 +1654,67 @@ const App = () => {
     restoreEditorSnapshot(next);
   }, [canvas, texts, lines, images, future, restoreEditorSnapshot, saveHistorySnapshot]);
 
-  const deleteElement = useCallback((id: string) => {
-    setTexts((currentTexts) => removeItemById(currentTexts, id));
-    setImages((currentImages) => removeItemById(currentImages, id));
-    setSelectedId((currentId) => (currentId === id ? null : currentId));
-    setCropSession((current) =>
-      current?.kind === 'image' && current.targetId === id ? null : current,
-    );
+  const groupSelection = useCallback(() => {
+    if (selectedUnits.length < 2) return;
+    savePendingHistory();
+    const ids = new Set(selectedMembers);
+    const groupId = `group-${crypto.randomUUID()}`;
+    const order = getGroupedOrder(canvasLayers, ids);
+    setImages((current) => groupObjects(current, ids, groupId, order));
+    setTexts((current) => groupObjects(current, ids, groupId, order));
+    setLines((current) => applyZIndexes(current, order));
+    setSelection(selectedMembers);
+    setMultiSelect(false);
+    setAnnouncement(`Grouped ${ids.size} objects.`);
+  }, [canvasLayers, selectedMembers, selectedUnits.length, savePendingHistory]);
 
-    if (pendingBgRemovalRef.current?.id === id) pendingBgRemovalRef.current = null;
-    setBgRemovalState((current) =>
-      'targetId' in current && current.targetId === id ? { status: 'idle' } : current,
-    );
-  }, []);
+  const ungroupSelection = useCallback(() => {
+    if (!selectedGroup) return;
+    savePendingHistory();
+    setTexts((current) => ungroupObjects(current, selectedGroup.id));
+    setImages((current) => ungroupObjects(current, selectedGroup.id));
+    setSelection(selectedMembers);
+    setMultiSelect(false);
+    setAnnouncement('Objects ungrouped.');
+  }, [savePendingHistory, selectedGroup, selectedMembers]);
 
-  const deleteSelected = useCallback(() => {
-    if (selectedId) deleteElement(selectedId);
-  }, [deleteElement, selectedId]);
+  const deleteObjects = useCallback(
+    (ids: string[]) => {
+      if (!ids.length) return;
+      savePendingHistory();
+      const removed = new Set(ids);
+      setTexts((items) => items.filter((item) => !removed.has(item.id)));
+      setImages((items) => items.filter((item) => !removed.has(item.id)));
+      setSelection((current) => current.filter((id) => !removed.has(id)));
+      setCropSession((current) =>
+        current?.kind === 'image' && removed.has(current.targetId) ? null : current,
+      );
+      if (pendingBgRemovalRef.current && removed.has(pendingBgRemovalRef.current.id))
+        pendingBgRemovalRef.current = null;
+      setBgRemovalState((current) =>
+        'targetId' in current && removed.has(current.targetId) ? { status: 'idle' } : current,
+      );
+    },
+    [savePendingHistory],
+  );
+  const deleteElement = (id: string) => deleteObjects([id]);
+  const deleteSelected = useCallback(
+    () => deleteObjects(selectedMembers),
+    [deleteObjects, selectedMembers],
+  );
 
   const arrangeLayer = useCallback(
     (id: string, action: LayerOrderAction) => {
-      const zIndexes = reorderLayer([...images, ...texts, ...lines], id, action);
-      if (!zIndexes) return;
+      const order = reorderLayer(layerUnits, id, action);
+      if (!order) return;
+      savePendingHistory();
+      const ids = sortLayers(applyZIndexes(layerUnits, order)).flatMap(layerMemberIds);
+      const zIndexes = new Map(ids.map((id, index) => [id, index + 1]));
       setImages((current) => applyZIndexes(current, zIndexes));
       setTexts((current) => applyZIndexes(current, zIndexes));
       setLines((current) => applyZIndexes(current, zIndexes));
     },
-    [images, texts, lines],
+    [layerUnits, savePendingHistory],
   );
 
   const [layerMenu, setLayerMenu] = useState<LayerContextMenuState | null>(null);
@@ -1624,10 +1724,16 @@ const App = () => {
     (id: string, event: Konva.KonvaEventObject<PointerEvent>) => {
       event.evt.preventDefault();
       if (tool !== 'select' || cropSession) return;
-      setSelectedId(id);
-      setLayerMenu({ id, x: event.evt.clientX, y: event.evt.clientY });
+      const unit = layerById.get(id);
+      if (!unit) return;
+      if (!selectedUnits.includes(unit)) setSelectedId(id);
+      setLayerMenu({
+        id: unit.id,
+        x: event.evt.clientX,
+        y: event.evt.clientY,
+      });
     },
-    [tool, cropSession],
+    [tool, cropSession, layerById, selectedUnits, setSelectedId],
   );
 
   // --- Keyboard Shortcuts ---
@@ -1659,6 +1765,11 @@ const App = () => {
         } else {
           undo();
         }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g' && tool === 'select') {
+        if (e.shiftKey ? !selectedGroup : selectedUnits.length < 2) return;
+        e.preventDefault();
+        if (e.shiftKey) ungroupSelection();
+        else groupSelection();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         redo();
@@ -1686,6 +1797,11 @@ const App = () => {
     redo,
     deleteSelected,
     arrangeLayer,
+    groupSelection,
+    ungroupSelection,
+    selectedGroup,
+    selectedUnits.length,
+    tool,
     selectedId,
     cropSession,
     expansionDraft,
@@ -1717,7 +1833,7 @@ const App = () => {
       });
       focusTextContent();
     },
-    [cropSession, focusTextContent, openMobileProps, tool],
+    [setSelectedId, cropSession, focusTextContent, openMobileProps, tool],
   );
 
   const addText = useCallback(() => {
@@ -1739,7 +1855,7 @@ const App = () => {
       openMobileProps();
     });
     focusTextContent(true);
-  }, [canvas, focusTextContent, lastText, openMobileProps]);
+  }, [setSelectedId, canvas, focusTextContent, lastText, openMobileProps]);
 
   const updateText = useCallback((id: string, attrs: ItemPatch<TextElement>) => {
     setTexts((currentTexts) => patchItemById(currentTexts, id, attrs));
@@ -1818,7 +1934,7 @@ const App = () => {
     setSelectedId(CANVAS_ID);
     setExpansionDraft(null);
     setAnnouncement('Canvas selected.');
-  }, [canvas, cropSession]);
+  }, [setSelectedId, canvas, cropSession]);
 
   const beginImageCrop = useCallback(
     (id: string) => {
@@ -1834,7 +1950,7 @@ const App = () => {
       setCropSession({ kind: 'image', targetId: id, draft: { ...image.crop }, aspect: 'free' });
       setAnnouncement('Image crop mode. Adjust the crop frame, then apply or cancel.');
     },
-    [images],
+    [setSelectedId, images],
   );
 
   const beginCanvasCrop = useCallback(() => {
@@ -1852,7 +1968,7 @@ const App = () => {
       draft: { x: 0, y: 0, width: canvas.width, height: canvas.height },
     });
     setAnnouncement('Canvas crop mode. Adjust the crop frame, then apply or cancel.');
-  }, [canvas]);
+  }, [setSelectedId, canvas]);
 
   const getCropSource = useCallback(
     (session: CropSession) => {
@@ -1991,6 +2107,7 @@ const App = () => {
       window.removeEventListener('paste', handlePaste);
     };
   }, [
+    setSelectedId,
     canvas,
     checkpointEditorHistory,
     cropSession,
@@ -2058,7 +2175,7 @@ const App = () => {
     setCropSession(null);
     setSelectedId(CANVAS_ID);
     setAnnouncement(`Canvas cropped to ${crop.width} by ${crop.height} pixels.`);
-  }, [canvas, checkpointEditorHistory, cropSession, images, shiftContent]);
+  }, [setSelectedId, canvas, checkpointEditorHistory, cropSession, images, shiftContent]);
 
   useEffect(() => {
     if (!cropSession) return;
@@ -2117,11 +2234,11 @@ const App = () => {
     (side: CanvasSide) => {
       if (!canvas) return;
       const perpendicularSize = side === 'left' || side === 'right' ? canvas.width : canvas.height;
-      const maxAddition =
-        side === 'left' || side === 'right'
-          ? MAX_CANVAS_SIZE - canvas.width
-          : MAX_CANVAS_SIZE - canvas.height;
+      const maxAddition = expansionLimit(canvas, side);
       if (maxAddition < 1) return;
+      setIsMobileAddOpen(false);
+      setSelectedId(CANVAS_ID);
+      setTool('select');
       expansionSideRef.current = side;
       setExpansionDraft({
         side,
@@ -2131,7 +2248,7 @@ const App = () => {
           canvas.fill.type === 'transparent' ? { type: 'solid', color: '#ffffff' } : canvas.fill,
       });
     },
-    [canvas],
+    [canvas, setSelectedId],
   );
 
   const setExpansionMode = useCallback(
@@ -2140,10 +2257,7 @@ const App = () => {
         if (!current || !canvas) return current;
         const perpendicularSize =
           current.side === 'left' || current.side === 'right' ? canvas.width : canvas.height;
-        const maxAddition =
-          current.side === 'left' || current.side === 'right'
-            ? MAX_CANVAS_SIZE - canvas.width
-            : MAX_CANVAS_SIZE - canvas.height;
+        const maxAddition = expansionLimit(canvas, current.side);
         return {
           ...current,
           mode,
@@ -2158,10 +2272,7 @@ const App = () => {
     if (!canvas || !expansionDraft) return;
 
     const { side, mode, fill } = expansionDraft;
-    const maxAddition =
-      side === 'left' || side === 'right'
-        ? MAX_CANVAS_SIZE - canvas.width
-        : MAX_CANVAS_SIZE - canvas.height;
+    const maxAddition = expansionLimit(canvas, side);
     if (maxAddition < 1) {
       setExpansionDraft(null);
       return;
@@ -2216,11 +2327,12 @@ const App = () => {
 
     setExpansionDraft(null);
     window.requestAnimationFrame(() => {
-      document
-        .querySelector<HTMLElement>('.keyboard-layer-controls [aria-pressed="true"]')
-        ?.focus();
+      const selector = window.matchMedia('(max-width: 767px)').matches
+        ? '[aria-controls="mobile-add"]'
+        : '.keyboard-layer-controls [aria-pressed="true"]';
+      document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
     });
-  }, [canvas, expansionDraft, lastText, shiftContent]);
+  }, [setSelectedId, canvas, expansionDraft, lastText, shiftContent]);
 
   const alignElementToCanvas = useCallback(
     (pos: AlignmentPosition) => {
@@ -2325,7 +2437,7 @@ const App = () => {
   };
 
   const handleMouseDown = (event: CanvasPointerEvent) => {
-    if (cropSession) return;
+    if (cropSession || ('button' in event.evt && event.evt.button !== 0)) return;
     if (tool === 'select') {
       const stage = event.target.getStage();
       const clickedOnEmpty = event.target === stage;
@@ -2342,7 +2454,8 @@ const App = () => {
       } else if (isSelectable) {
         const id = targetId;
         if (!id) return;
-        setSelectedId(id);
+        if (!multiSelect && !event.evt.shiftKey && !selectedMembers.includes(id))
+          selectLayer(id, false);
         setExpansionDraft(null);
       }
       return;
@@ -2776,8 +2889,7 @@ const App = () => {
   const stageMetrics = canvas
     ? getStageViewportMetrics(canvas.width, canvas.height, canvasZoom)
     : null;
-  const selectionTargetId =
-    selectedId && selectedId !== CANVAS_ID && tool === 'select' && !cropSession ? selectedId : null;
+  const showTransformer = selectedMembers.length > 0 && tool === 'select' && !cropSession;
   const selectionRefreshKey = stageMetrics
     ? selectedText
       ? `${stageMetrics.stageScale}:${stageMetrics.cssScale}:${stageMetrics.stageBleed}:${isCoarsePointer}:${selectedText.x}:${selectedText.y}:${selectedText.width ?? 'auto'}:${selectedText.fontSize}:${selectedText.strokeWidth}:${selectedText.rotation ?? 0}:${selectedText.text}:${selectedText.fontFamily}:${selectedText.fontWeight}:${selectedText.allCaps}`
@@ -2791,23 +2903,38 @@ const App = () => {
       : 'Crop image'
     : tool === 'draw'
       ? 'Draw'
-      : selectedText
-        ? 'Text'
-        : selectedImage
-          ? 'Image'
-          : selectedId === CANVAS_ID
-            ? 'Canvas'
-            : 'Properties';
+      : selectedGroup
+        ? 'Group'
+        : selectedUnits.length > 1
+          ? 'Selection'
+          : selectedText
+            ? 'Text'
+            : selectedImage
+              ? 'Image'
+              : selectedId === CANVAS_ID
+                ? 'Canvas'
+                : 'Properties';
 
-  const canvasLayers = sortLayers([
-    ...images.map((i) => ({ ...i, _itemType: 'image' as const })),
-    ...texts.map((t) => ({ ...t, _itemType: 'text' as const })),
-    ...lines.map((l) => ({ ...l, _itemType: 'line' as const })),
-  ]);
-  const allElements = canvasLayers.filter(
-    (element): element is Exclude<(typeof canvasLayers)[number], { _itemType: 'line' }> =>
-      element._itemType !== 'line',
-  );
+  const layerLabel = (element: (typeof allElements)[number]) =>
+    element.type === 'group'
+      ? `Group (${element.members.length} objects)`
+      : element.type === 'text'
+        ? `Text: ${element.text || 'empty text'}`
+        : `Image ${images.findIndex((image) => image.id === element.id) + 1}`;
+  const groupingButton =
+    selectedGroup || selectedUnits.length > 1 ? (
+      <button
+        type="button"
+        onClick={selectedGroup ? ungroupSelection : groupSelection}
+        title={selectedGroup ? 'Ungroup (Ctrl/Cmd Shift G)' : 'Group (Ctrl/Cmd G)'}
+        className="flex min-h-11 items-center justify-center gap-2 rounded-md bg-accent px-3 text-sm font-medium text-on-accent hover:bg-accent-hover"
+      >
+        {selectedGroup ? <Ungroup size={16} /> : <GroupIcon size={16} />}
+        {selectedGroup ? 'Ungroup' : 'Group objects'}
+      </button>
+    ) : null;
+  const showExpansionControls =
+    canvas && selectedId === CANVAS_ID && tool === 'select' && !expansionDraft && !cropSession;
   const canvasDescription = canvas
     ? `Meme canvas, ${canvas.width} by ${canvas.height} pixels. ${images.length} ${images.length === 1 ? 'image' : 'images'}, ${texts.length} text ${texts.length === 1 ? 'element' : 'elements'}, and ${lines.length} drawn ${lines.length === 1 ? 'line' : 'lines'}.${texts.length > 0 ? ` Text content: ${texts.map((text) => text.text || 'empty text').join('; ')}.` : ''}`
     : 'No meme canvas has been created yet.';
@@ -3007,15 +3134,30 @@ const App = () => {
               type="button"
               onClick={() => {
                 setTool('select');
+                setMultiSelect(false);
                 setIsMobilePropsOpen(false);
               }}
               disabled={Boolean(cropSession)}
               aria-label="Select tool"
-              aria-pressed={tool === 'select' && !cropSession}
-              className={`hidden md:order-1 md:flex ${TOOLBAR_BUTTON_CLASS} ${tool === 'select' && !cropSession ? TOOLBAR_BUTTON_ACTIVE_CLASS : TOOLBAR_BUTTON_IDLE_CLASS}`}
-              title="Select Tool"
+              aria-pressed={tool === 'select' && !multiSelect && !cropSession}
+              className={`hidden md:order-1 md:flex ${TOOLBAR_BUTTON_CLASS} ${tool === 'select' && !multiSelect && !cropSession ? TOOLBAR_BUTTON_ACTIVE_CLASS : TOOLBAR_BUTTON_IDLE_CLASS}`}
+              title="Select (Shift-click to select multiple objects)"
             >
               <MousePointer2 size={20} />
+            </button>
+            <button
+              type="button"
+              aria-label="Select multiple objects"
+              aria-pressed={multiSelect}
+              title="Select multiple objects (or Shift-click)"
+              disabled={Boolean(cropSession) || allElements.length < 2}
+              onClick={() => {
+                setTool('select');
+                setMultiSelect((value) => !value);
+              }}
+              className={`hidden md:order-1 md:flex ${TOOLBAR_BUTTON_CLASS} ${multiSelect ? TOOLBAR_BUTTON_ACTIVE_CLASS : TOOLBAR_BUTTON_IDLE_CLASS} disabled:opacity-40`}
+            >
+              <GroupIcon size={20} />
             </button>
             <button
               type="button"
@@ -3070,6 +3212,7 @@ const App = () => {
                 setIsMobilePropsOpen(false);
               }}
               disabled={!canvas || Boolean(cropSession)}
+              aria-controls="mobile-add"
               aria-label="Add to meme"
               aria-expanded={isMobileAddOpen}
               className={`mobile-only-tab mobile-tab-item order-2 md:hidden ${isMobileAddOpen ? 'text-accent-hover' : 'text-content-muted'}`}
@@ -3090,7 +3233,7 @@ const App = () => {
             <button
               type="button"
               onClick={() => {
-                if (!selectedId) selectCanvas();
+                if (!selectedMembers.length && !selectedId) selectCanvas();
                 setTool('select');
                 setIsMobileAddOpen(false);
                 setIsMobileLayersOpen(false);
@@ -3165,6 +3308,9 @@ const App = () => {
               />
             </div>
           )}
+          {canvas && showExpansionControls && (
+            <CanvasEdgeControls canvas={canvas} onAdd={openExpansion} mobile />
+          )}
           {!cropSession && !expansionDraft && selectedImage && tool === 'select' && (
             <div className="z-30 flex shrink-0 justify-center border-b border-border bg-background/95 px-2 py-1.5 md:hidden">
               <ImageContextualControls
@@ -3188,7 +3334,7 @@ const App = () => {
               !canvas
                 ? 'items-start justify-center overflow-auto p-0 md:items-center md:p-8'
                 : isCanvasScrollable || expansionDraft
-                  ? `items-start justify-start overflow-auto p-14 ${expansionDraft ? 'pb-[52dvh] md:pb-14' : ''}`
+                  ? 'items-start justify-start overflow-auto p-14'
                   : 'items-center justify-center overflow-hidden p-3 md:p-8'
             }`}
             onDragOver={handleDragOver}
@@ -3300,16 +3446,14 @@ const App = () => {
                   >
                     Canvas
                   </button>
-                  {allElements.map((element, index) => (
+                  {allElements.map((element) => (
                     <button
                       key={`keyboard-${element.id}`}
                       type="button"
-                      onClick={() => setSelectedId(element.id)}
-                      aria-pressed={selectedId === element.id}
+                      onClick={(event) => selectLayer(element.id, multiSelect || event.shiftKey)}
+                      aria-pressed={selectedUnits.includes(element)}
                     >
-                      {element._itemType === 'text'
-                        ? `Text: ${element.text || 'empty text'}`
-                        : `Image ${allElements.slice(0, index + 1).filter((item) => item._itemType === 'image').length}`}
+                      {layerLabel(element)}
                     </button>
                   ))}
                 </div>
@@ -3347,6 +3491,14 @@ const App = () => {
                     transform: `scale(${stageMetrics.cssScale})`,
                     transformOrigin: 'top left',
                   }}
+                  onClick={(event) => {
+                    if (tool === 'select' && !cropSession && event.evt.button === 0)
+                      selectLayer(event.target.id(), multiSelect || event.evt.shiftKey);
+                  }}
+                  onTap={(event) => {
+                    if (tool === 'select' && !cropSession)
+                      selectLayer(event.target.id(), multiSelect);
+                  }}
                   onMouseDown={handleMouseDown}
                   onMouseEnter={updateBrushCursor}
                   onMouseMove={handleMouseMove}
@@ -3373,7 +3525,7 @@ const App = () => {
                         fill={canvas.fill.type === 'solid' ? canvas.fill.color : 'rgba(0,0,0,0)'}
                       />
                       {canvasLayers.map((element) => {
-                        if (element._itemType === 'line') {
+                        if (element.type === 'line') {
                           return element.points.length === 2 ? (
                             <Circle
                               key={element.id}
@@ -3399,14 +3551,12 @@ const App = () => {
                             />
                           );
                         }
-                        return element._itemType === 'image' ? (
+                        return element.type === 'image' ? (
                           <ImageElementItem
                             key={element.id}
                             data={toKonvaElementData(element)}
-                            isSelected={element.id === selectedId && tool === 'select'}
-                            onSelect={(id: string) => {
-                              if (tool === 'select' && !cropSession) setSelectedId(id);
-                            }}
+                            isSelected={selectedMembers.includes(element.id) && tool === 'select'}
+                            singleSelection={element.id === selectedId}
                             onContextMenu={openLayerMenu}
                             onChange={updateImage}
                             tool={tool}
@@ -3430,10 +3580,8 @@ const App = () => {
                           <TextElementItem
                             key={element.id}
                             data={toKonvaElementData(element)}
-                            isSelected={element.id === selectedId && tool === 'select'}
-                            onSelect={(id: string) => {
-                              if (tool === 'select' && !cropSession) setSelectedId(id);
-                            }}
+                            isSelected={selectedMembers.includes(element.id) && tool === 'select'}
+                            singleSelection={element.id === selectedId}
                             onEdit={editText}
                             onContextMenu={openLayerMenu}
                             onChange={updateText}
@@ -3444,9 +3592,10 @@ const App = () => {
                     </Group>
                   </Layer>
                   <Layer ref={controlsLayerRef}>
-                    {selectionTargetId && (
+                    {showTransformer && (
                       <SelectionTransformer
-                        targetId={selectionTargetId}
+                        targetIds={selectedMembers}
+                        onStart={savePendingHistory}
                         isText={Boolean(selectedText)}
                         isImage={Boolean(selectedImage)}
                         refreshKey={selectionRefreshKey}
@@ -3458,10 +3607,9 @@ const App = () => {
                     )}
                   </Layer>
                 </Stage>
-                {selectedId === CANVAS_ID &&
-                  tool === 'select' &&
-                  !expansionDraft &&
-                  !cropSession && <CanvasEdgeControls canvas={canvas} onAdd={openExpansion} />}
+                {showExpansionControls && (
+                  <CanvasEdgeControls canvas={canvas} onAdd={openExpansion} />
+                )}
                 {cropSession && cropSource && cropProjection && (
                   <CropOverlay
                     kind={cropSession.kind}
@@ -3483,17 +3631,24 @@ const App = () => {
                     zoom={canvasZoom}
                     draft={expansionDraft}
                     onChange={setExpansionDraft}
-                    onModeChange={setExpansionMode}
-                    onApply={applyExpansion}
-                    onCancel={cancelExpansion}
                   />
                 )}
               </div>
             )}
           </section>
+          {canvas && expansionDraft && (
+            <CanvasExpansionForm
+              canvas={canvas}
+              draft={expansionDraft}
+              onChange={setExpansionDraft}
+              onModeChange={setExpansionMode}
+              onApply={applyExpansion}
+              onCancel={cancelExpansion}
+            />
+          )}
         </div>
 
-        {canvas && !isMobilePropsOpen && (
+        {canvas && !expansionDraft && !isMobilePropsOpen && (
           <>
             <output
               className={`pointer-events-none absolute bottom-[calc(5rem+env(safe-area-inset-bottom))] left-1/2 z-20 -translate-x-1/2 rounded-full bg-background px-3 py-2 text-xs font-semibold tabular-nums text-content-strong shadow-lg transition-opacity md:hidden ${isZoomHudVisible ? 'opacity-100' : 'opacity-0'}`}
@@ -3667,6 +3822,18 @@ const App = () => {
                 onResize={resizeCanvasTo}
                 onFillChange={updateCanvasFill}
               />
+            ) : groupingButton ? (
+              <div className="grid gap-3">
+                <h3 className="section-title">{selectedMembers.length} objects selected</h3>
+                {groupingButton}
+                <button
+                  type="button"
+                  onClick={deleteSelected}
+                  className="min-h-11 rounded-md text-sm text-danger hover:bg-danger-strong/10"
+                >
+                  {selectedGroup ? 'Delete group' : 'Delete selected objects'}
+                </button>
+              </div>
             ) : selectedText ? (
               <div key={selectedText.id} className="space-y-6">
                 {/* Content Section */}
@@ -4033,7 +4200,9 @@ const App = () => {
       {layerMenu && allElements.some((element) => element.id === layerMenu.id) && (
         <LayerContextMenu
           menu={layerMenu}
-          {...getLayerOrderAvailability(canvasLayers, layerMenu.id)}
+          {...getLayerOrderAvailability(layerUnits, layerMenu.id)}
+          onGroup={selectedUnits.length > 1 ? groupSelection : undefined}
+          onUngroup={selectedGroup ? ungroupSelection : undefined}
           onArrange={arrangeLayer}
           onClose={closeLayerMenu}
         />
@@ -4048,17 +4217,26 @@ const App = () => {
         dialogRef={mobileLayersDialogRef}
         feedback={feedbackNotice}
       >
+        {allElements.length > 1 && (
+          <button
+            type="button"
+            aria-pressed={multiSelect}
+            className="min-h-11 text-sm font-medium text-accent-hover"
+            onClick={() => {
+              setTool('select');
+              setMultiSelect((value) => !value);
+            }}
+          >
+            {multiSelect ? 'Finish selecting' : 'Select multiple'}
+          </button>
+        )}
         <div className="max-h-[55dvh] overflow-y-auto rounded-xl bg-surface">
           {allElements.length === 0 ? (
             <p className="px-4 py-8 text-center text-sm text-content-muted">No layers yet.</p>
           ) : (
             [...allElements].reverse().map((element, index) => {
-              const isSelected = element.id === selectedId;
-              const label =
-                element._itemType === 'text'
-                  ? element.text || 'Text'
-                  : `Image ${images.findIndex((image) => image.id === element.id) + 1}`;
-
+              const isSelected = selectedUnits.includes(element);
+              const label = layerLabel(element);
               return (
                 <button
                   key={element.id}
@@ -4066,15 +4244,22 @@ const App = () => {
                   aria-pressed={isSelected}
                   data-dialog-initial-focus={index === 0 ? true : undefined}
                   onClick={() => {
-                    setSelectedId(element.id);
+                    selectLayer(element.id, multiSelect);
                     setTool('select');
+                    if (multiSelect) return;
                     closeMobileLayers();
                     openMobileProps();
                   }}
                   className={`flex min-h-14 w-full items-center gap-3 border-b border-border px-4 py-2 text-left last:border-b-0 ${isSelected ? 'bg-accent/15 text-accent-hover' : 'text-content-secondary'}`}
                 >
                   <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-background text-content-muted">
-                    {element._itemType === 'text' ? <Type size={18} /> : <ImageIcon size={18} />}
+                    {element.type === 'group' ? (
+                      <GroupIcon size={18} />
+                    ) : element.type === 'text' ? (
+                      <Type size={18} />
+                    ) : (
+                      <ImageIcon size={18} />
+                    )}
                   </span>
                   <span className="min-w-0 flex-1">
                     <strong className="block truncate text-sm font-medium">{label}</strong>
@@ -4088,6 +4273,7 @@ const App = () => {
             })
           )}
         </div>
+        {groupingButton && <div className="mt-3 grid">{groupingButton}</div>}
       </MobileDialogSheet>
 
       <MobileDialogSheet
@@ -4150,6 +4336,7 @@ const App = () => {
             </span>
           </button>
         </div>
+        {canvas && <CanvasEdgeControls canvas={canvas} onAdd={openExpansion} mobile />}
         <button
           type="button"
           onClick={() => {
@@ -4647,7 +4834,8 @@ const CropControlBar = memo(
 );
 
 interface SelectionTransformerProps {
-  targetId: string;
+  targetIds: string[];
+  onStart: () => void;
   isText: boolean;
   isImage: boolean;
   refreshKey: string;
@@ -4659,7 +4847,8 @@ interface SelectionTransformerProps {
 
 const SelectionTransformer = memo(
   ({
-    targetId,
+    targetIds,
+    onStart,
     isText,
     isImage,
     refreshKey,
@@ -4673,8 +4862,7 @@ const SelectionTransformer = memo(
     const metrics = getTransformerHandleMetrics(stageMetrics.cssScale, isCoarsePointer, isText);
 
     useSelectedTransformer(
-      true,
-      targetId,
+      targetIds,
       artworkLayerRef,
       transformerRef,
       refreshKey,
@@ -4683,7 +4871,9 @@ const SelectionTransformer = memo(
         const displayWidth = rect.width * Math.abs(node.scaleX()) * canvasZoom;
         const displayHeight = rect.height * Math.abs(node.scaleY()) * canvasZoom;
         transformer.enabledAnchors(
-          getEnabledTransformerAnchors(displayWidth, displayHeight, isCoarsePointer),
+          targetIds.length > 1
+            ? ['top-left', 'top-right', 'bottom-left', 'bottom-right']
+            : getEnabledTransformerAnchors(displayWidth, displayHeight, isCoarsePointer),
         );
       },
     );
@@ -4698,7 +4888,16 @@ const SelectionTransformer = memo(
 
     const boundBoxFunc = useCallback(
       (previousBox: TransformBox, nextBox: TransformBox): TransformBox => {
-        if (isImage) {
+        if (targetIds.length > 1 && nextBox.width < previousBox.width) {
+          const ratio = nextBox.width / previousBox.width;
+          const tooSmall = transformerRef.current
+            ?.nodes()
+            .some(
+              (node) => node instanceof Konva.Text && node.fontSize() * node.scaleY() * ratio < 5,
+            );
+          if (tooSmall) return previousBox;
+        }
+        if (isImage || targetIds.length > 1) {
           return constrainImageTransform(previousBox, nextBox, 5 * stageMetrics.stageScale);
         }
         return {
@@ -4706,7 +4905,7 @@ const SelectionTransformer = memo(
           width: Math.max(30 * stageMetrics.stageScale, nextBox.width),
         };
       },
-      [isImage, stageMetrics.stageScale],
+      [isImage, stageMetrics.stageScale, targetIds.length],
     );
 
     return (
@@ -4722,6 +4921,8 @@ const SelectionTransformer = memo(
         anchorStroke={themeColors.onAccent}
         anchorFill={themeColors.accent}
         anchorStyleFunc={anchorStyleFunc}
+        onTransformStart={onStart}
+        onDragStart={onStart}
         flipEnabled={isImage}
         boundBoxFunc={boundBoxFunc}
       />
@@ -4729,94 +4930,90 @@ const SelectionTransformer = memo(
   },
 );
 
+const EXPANSION_EDGES = [
+  {
+    side: 'top',
+    label: 'Above',
+    description: 'above',
+    position: '-top-5 left-1/2 -translate-x-1/2',
+  },
+  {
+    side: 'right',
+    label: 'Right',
+    description: 'to the right of',
+    position: '-right-5 top-1/2 -translate-y-1/2',
+  },
+  {
+    side: 'bottom',
+    label: 'Below',
+    description: 'below',
+    position: '-bottom-5 left-1/2 -translate-x-1/2',
+  },
+  {
+    side: 'left',
+    label: 'Left',
+    description: 'to the left of',
+    position: '-left-5 top-1/2 -translate-y-1/2',
+  },
+] as const;
+
+const expansionLimit = (canvas: CanvasState, side: CanvasSide) =>
+  MAX_CANVAS_SIZE - (side === 'left' || side === 'right' ? canvas.width : canvas.height);
+
 interface CanvasEdgeControlsProps {
   canvas: CanvasState;
   onAdd: (side: CanvasSide) => void;
+  mobile?: boolean;
 }
 
-const CanvasEdgeControls = memo(({ canvas, onAdd }: CanvasEdgeControlsProps) => {
-  const buttonClass =
-    'absolute z-20 flex h-11 w-11 items-center justify-center rounded-full border border-border-strong bg-background text-content shadow-md hover:border-accent hover:text-accent-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-hover transition-colors disabled:cursor-not-allowed disabled:opacity-30';
-  const horizontalDisabled = canvas.width >= MAX_CANVAS_SIZE;
-  const verticalDisabled = canvas.height >= MAX_CANVAS_SIZE;
-
-  return (
-    <div role="group" aria-label="Expand canvas controls">
+const CanvasEdgeControls = memo(({ canvas, onAdd, mobile = false }: CanvasEdgeControlsProps) => (
+  <div
+    role="group"
+    aria-label="Expand canvas controls"
+    className={
+      mobile
+        ? 'flex shrink-0 flex-wrap items-center justify-center gap-1 border-y border-border bg-background px-2 py-1 md:hidden md:pointer-coarse:flex'
+        : 'hidden md:block md:pointer-coarse:hidden'
+    }
+  >
+    {mobile && <span className="px-1 text-xs font-medium text-content-muted">Expand</span>}
+    {EXPANSION_EDGES.map(({ side, label, description, position }) => (
       <button
+        key={side}
         type="button"
-        data-canvas-edge="top"
-        onClick={() => onAdd('top')}
-        disabled={verticalDisabled}
-        className={`${buttonClass} -top-5 left-1/2 -translate-x-1/2`}
-        aria-label="Add above canvas"
-        title="Add above"
+        data-canvas-edge={side}
+        onClick={() => onAdd(side)}
+        disabled={expansionLimit(canvas, side) < 1}
+        aria-label={`Add ${description} canvas`}
+        title={`Add ${description} canvas`}
+        className={`flex min-h-11 items-center justify-center gap-1 border border-border-strong bg-background text-content hover:border-accent hover:text-accent-hover disabled:opacity-30 ${mobile ? 'min-w-11 rounded-lg px-1.5 text-xs' : `absolute z-20 w-11 rounded-full shadow-md ${position}`}`}
       >
-        <Plus size={20} />
+        <Plus size={mobile ? 14 : 20} />
+        {mobile && label}
       </button>
-      <button
-        type="button"
-        data-canvas-edge="right"
-        onClick={() => onAdd('right')}
-        disabled={horizontalDisabled}
-        className={`${buttonClass} -right-5 top-1/2 -translate-y-1/2`}
-        aria-label="Add to right of canvas"
-        title="Add right"
-      >
-        <Plus size={20} />
-      </button>
-      <button
-        type="button"
-        data-canvas-edge="bottom"
-        onClick={() => onAdd('bottom')}
-        disabled={verticalDisabled}
-        className={`${buttonClass} -bottom-5 left-1/2 -translate-x-1/2`}
-        aria-label="Add below canvas"
-        title="Add below"
-      >
-        <Plus size={20} />
-      </button>
-      <button
-        type="button"
-        data-canvas-edge="left"
-        onClick={() => onAdd('left')}
-        disabled={horizontalDisabled}
-        className={`${buttonClass} -left-5 top-1/2 -translate-y-1/2`}
-        aria-label="Add to left of canvas"
-        title="Add left"
-      >
-        <Plus size={20} />
-      </button>
-    </div>
-  );
-});
+    ))}
+  </div>
+));
 
 interface CanvasExpansionPreviewProps {
   canvas: CanvasState;
   zoom: number;
   draft: ExpansionDraft;
   onChange: (draft: ExpansionDraft) => void;
+}
+
+interface CanvasExpansionFormProps extends Omit<CanvasExpansionPreviewProps, 'zoom'> {
   onModeChange: (mode: ExpansionMode) => void;
   onApply: () => void;
   onCancel: () => void;
 }
 
 const CanvasExpansionPreview = memo(
-  ({
-    canvas,
-    zoom,
-    draft,
-    onChange,
-    onModeChange,
-    onApply,
-    onCancel,
-  }: CanvasExpansionPreviewProps) => {
+  ({ canvas, zoom, draft, onChange }: CanvasExpansionPreviewProps) => {
     const dragStart = useRef<{ coordinate: number; size: number } | null>(null);
-    const dialogRef = useDialogFocus(true, onCancel, false);
     const sizeOnScreen = draft.size * zoom;
     const isHorizontalAddition = draft.side === 'left' || draft.side === 'right';
-    const maxAddition = isHorizontalAddition
-      ? MAX_CANVAS_SIZE - canvas.width
-      : MAX_CANVAS_SIZE - canvas.height;
+    const maxAddition = expansionLimit(canvas, draft.side);
     const previewStyle: React.CSSProperties =
       draft.side === 'top'
         ? { left: 0, top: -sizeOnScreen, width: '100%', height: sizeOnScreen }
@@ -4889,56 +5086,66 @@ const CanvasExpansionPreview = memo(
     };
 
     return (
-      <React.Fragment>
+      <div
+        className={`pointer-events-none absolute z-10 border-2 border-dashed border-accent-hover/80 ${draft.fill.type === 'transparent' ? 'canvas-transparency-grid' : ''}`}
+        style={{
+          ...previewStyle,
+          backgroundColor: draft.fill.type === 'solid' ? draft.fill.color : undefined,
+        }}
+      >
         <div
-          className={`pointer-events-none absolute z-10 border-2 border-dashed border-accent-hover/80 ${draft.fill.type === 'transparent' ? 'canvas-transparency-grid' : ''}`}
-          style={{
-            ...previewStyle,
-            backgroundColor: draft.fill.type === 'solid' ? draft.fill.color : undefined,
-          }}
+          role="slider"
+          tabIndex={0}
+          aria-label={`Resize space ${sideLabel}`}
+          aria-orientation={isHorizontalAddition ? 'horizontal' : 'vertical'}
+          aria-valuemin={1}
+          aria-valuemax={maxAddition}
+          aria-valuenow={Math.round(draft.size)}
+          aria-valuetext={`${Math.round(draft.size)} pixels`}
+          className="pointer-events-auto absolute z-30 flex touch-none items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-content-strong"
+          style={handleStyle}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={finishDrag}
+          onPointerCancel={finishDrag}
+          onLostPointerCapture={finishDrag}
+          onKeyDown={handleResizeKeyDown}
         >
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label={`Resize space ${sideLabel}`}
-            aria-orientation={isHorizontalAddition ? 'horizontal' : 'vertical'}
-            aria-valuemin={1}
-            aria-valuemax={maxAddition}
-            aria-valuenow={Math.round(draft.size)}
-            aria-valuetext={`${Math.round(draft.size)} pixels`}
-            className="pointer-events-auto absolute z-30 flex touch-none items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-content-strong"
-            style={handleStyle}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={finishDrag}
-            onPointerCancel={finishDrag}
-            onLostPointerCapture={finishDrag}
-            onKeyDown={handleResizeKeyDown}
-          >
-            <span
-              aria-hidden="true"
-              className={`rounded-full bg-accent-hover shadow-[0_0_0_2px_rgba(0,0,0,0.45)] ${
-                isHorizontalAddition ? 'h-14 w-1.5' : 'h-1.5 w-14'
-              }`}
-            />
-          </div>
+          <span
+            aria-hidden="true"
+            className={`rounded-full bg-accent-hover shadow-[0_0_0_2px_rgba(0,0,0,0.45)] ${
+              isHorizontalAddition ? 'h-14 w-1.5' : 'h-1.5 w-14'
+            }`}
+          />
         </div>
-        <div
-          ref={dialogRef}
-          role="dialog"
-          aria-labelledby="canvas-expansion-title"
-          aria-describedby="canvas-expansion-description"
-          tabIndex={-1}
-          className="fixed inset-x-0 bottom-0 z-[60] max-h-[50dvh] overflow-y-auto rounded-t-2xl border-t border-border bg-background p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-left leading-normal shadow-lg md:absolute md:inset-auto md:left-1/2 md:top-1/2 md:z-40 md:max-h-none md:w-[min(19rem,calc(100vw-2rem))] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-xl md:border md:pb-4"
-          onPointerDown={(event) => event.stopPropagation()}
-        >
+      </div>
+    );
+  },
+);
+
+const CanvasExpansionForm = memo(
+  ({ canvas, draft, onChange, onModeChange, onApply, onCancel }: CanvasExpansionFormProps) => {
+    const dialogRef = useDialogFocus(true, onCancel, false);
+    const sideLabel = EXPANSION_EDGES.find((edge) => edge.side === draft.side)!.label.toLowerCase();
+    const maxAddition = expansionLimit(canvas, draft.side);
+    return (
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-labelledby="canvas-expansion-title"
+        aria-describedby="canvas-expansion-description"
+        tabIndex={-1}
+        className="z-40 flex max-h-[65%] min-h-0 shrink-0 flex-col border-t border-border bg-background p-3 text-left leading-normal shadow-lg md:absolute md:left-1/2 md:top-1/2 md:max-h-[95%] md:w-[min(19rem,calc(100%-2rem))] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-xl md:border md:p-4"
+        onPointerDown={(event) => event.stopPropagation()}
+      >
+        <div className="min-h-0 overflow-y-auto overscroll-contain px-1">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 id="canvas-expansion-title" className="text-sm font-semibold text-content-strong">
                 Add {sideLabel}
               </h2>
               <p id="canvas-expansion-description" className="mt-0.5 text-xs text-content-muted">
-                Drag the highlighted outside edge or use its arrow keys to resize.
+                Enter a size in pixels or drag the highlighted edge.
               </p>
             </div>
             <button
@@ -5014,16 +5221,15 @@ const CanvasExpansionPreview = memo(
               className="mt-2"
             />
           </div>
-
-          <button
-            type="button"
-            onClick={onApply}
-            className="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-semibold text-on-accent hover:bg-accent-hover"
-          >
-            <Check size={17} /> Add {Math.round(draft.size)} px
-          </button>
         </div>
-      </React.Fragment>
+        <button
+          type="button"
+          onClick={onApply}
+          className="mt-3 flex min-h-11 w-full shrink-0 items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-semibold text-on-accent hover:bg-accent-hover"
+        >
+          <Check size={17} /> Add {Math.round(draft.size)} px
+        </button>
+      </div>
     );
   },
 );
@@ -5135,7 +5341,7 @@ type LayerContextMenuHandler = (id: string, event: Konva.KonvaEventObject<Pointe
 interface TextElementItemProps {
   data: TextElement;
   isSelected: boolean;
-  onSelect: (id: string) => void;
+  singleSelection: boolean;
   onEdit: (id: string) => void;
   onContextMenu: LayerContextMenuHandler;
   onChange: (id: string, attrs: ItemPatch<TextElement>) => void;
@@ -5143,7 +5349,15 @@ interface TextElementItemProps {
 }
 
 const TextElementItem = memo(
-  ({ data, isSelected, onSelect, onEdit, onContextMenu, onChange, tool }: TextElementItemProps) => {
+  ({
+    data,
+    isSelected,
+    singleSelection,
+    onEdit,
+    onContextMenu,
+    onChange,
+    tool,
+  }: TextElementItemProps) => {
     const shapeRef = useRef<Konva.Text | null>(null);
     const axisLockedDragHandlers = useAxisLockedDrag();
 
@@ -5156,16 +5370,14 @@ const TextElementItem = memo(
         fillAfterStrokeEnabled
         draggable={tool === 'select' && isSelected}
         listening={tool === 'select'}
-        onClick={() => onSelect(data.id)}
-        onTap={() => onSelect(data.id)}
-        onDblClick={() => onEdit(data.id)}
+        onDblClick={() => singleSelection && onEdit(data.id)}
         onDblTap={(event) => {
           event.cancelBubble = true;
           event.evt.preventDefault();
-          onEdit(data.id);
+          if (singleSelection) onEdit(data.id);
         }}
         onContextMenu={(event) => onContextMenu(data.id, event)}
-        {...axisLockedDragHandlers}
+        {...(singleSelection ? axisLockedDragHandlers : {})}
         onDragEnd={(event) => {
           const node = event.target as Konva.Text;
           onChange(data.id, {
@@ -5184,7 +5396,15 @@ const TextElementItem = memo(
             x: round2(node.x()),
             y: round2(node.y()),
             fontSize: round2(Math.max(5, node.fontSize() * scaleY)),
-            width: round2(node.width() * scaleX),
+            ...(!singleSelection && {
+              shadowBlur: node.shadowBlur() * scaleY,
+              shadowOffsetX: node.shadowOffsetX() * scaleX,
+              shadowOffsetY: node.shadowOffsetY() * scaleY,
+            }),
+            width:
+              !singleSelection && data.width === undefined
+                ? undefined
+                : round2(node.width() * scaleX),
             strokeWidth: round2(node.strokeWidth() * scaleY),
             rotation: round2(node.rotation()),
           });
@@ -5371,7 +5591,7 @@ interface ImageElementItemProps extends Omit<ImageContextualControlsProps, 'imag
   canvasZoom: number;
   data: ImageElement;
   isSelected: boolean;
-  onSelect: (id: string) => void;
+  singleSelection: boolean;
   onContextMenu: LayerContextMenuHandler;
   onChange: (id: string, attrs: ItemPatch<ImageElement>) => void;
   tool: EditorTool;
@@ -5383,7 +5603,7 @@ const ImageElementItem = memo(
   ({
     data,
     isSelected,
-    onSelect,
+    singleSelection,
     onContextMenu,
     onChange,
     tool,
@@ -5503,10 +5723,8 @@ const ImageElementItem = memo(
             cropHeight={crop.height}
             draggable={tool === 'select' && isSelected}
             listening={tool === 'select'}
-            onClick={() => onSelect(data.id)}
-            onTap={() => onSelect(data.id)}
             onContextMenu={(event) => onContextMenu(data.id, event)}
-            {...axisLockedDragHandlers}
+            {...(singleSelection ? axisLockedDragHandlers : {})}
             onTransform={updateHtmlPos}
             onDragEnd={(event) => {
               const node = event.target as Konva.Image;
@@ -5518,14 +5736,14 @@ const ImageElementItem = memo(
               onChange(data.id, {
                 x: round2(node.x()),
                 y: round2(node.y()),
-                scaleX: round2(node.scaleX()),
-                scaleY: round2(node.scaleY()),
+                scaleX: singleSelection ? round2(node.scaleX()) : node.scaleX(),
+                scaleY: singleSelection ? round2(node.scaleY()) : node.scaleY(),
                 rotation: round2(node.rotation()),
               });
             }}
           />
         )}
-        {isSelected && tool === 'select' && !cropDraft && (
+        {singleSelection && isSelected && tool === 'select' && !cropDraft && (
           <Html divProps={{ style: { pointerEvents: 'none' } }}>
             <div
               ref={setHtmlDivRef}
