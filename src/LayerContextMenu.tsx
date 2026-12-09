@@ -1,4 +1,4 @@
-import { BringToFront, ChevronDown, ChevronUp, SendToBack } from 'lucide-react';
+import { BringToFront, ChevronDown, ChevronUp, Group, Ungroup, SendToBack } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import type { LayerOrderAction } from './layerOrder';
@@ -13,6 +13,8 @@ interface LayerContextMenuProps {
   menu: LayerContextMenuState;
   canMoveUp: boolean;
   canMoveDown: boolean;
+  onGroup?: () => void;
+  onUngroup?: () => void;
   onArrange: (id: string, action: LayerOrderAction) => void;
   onClose: () => void;
 }
@@ -34,12 +36,17 @@ const LAYER_MENU_ITEMS: {
   { action: 'back', label: 'Send to back', shortcut: `${MOD}${SHIFT}[`, Icon: SendToBack },
 ];
 
+const MENU_BUTTON_CLASS =
+  'flex min-h-11 w-full items-center gap-2 rounded-md px-3 text-left text-sm text-content hover:bg-surface-hover hover:text-content-strong focus-visible:bg-surface-hover focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent pointer-fine:min-h-9';
+
 const VIEWPORT_MARGIN = 8;
 
 export const LayerContextMenu = ({
   menu,
   canMoveUp,
   canMoveDown,
+  onGroup,
+  onUngroup,
   onArrange,
   onClose,
 }: LayerContextMenuProps) => {
@@ -109,31 +116,50 @@ export const LayerContextMenu = ({
       <div
         ref={menuRef}
         role="menu"
-        aria-label="Arrange layer"
+        aria-label="Layer actions"
         style={{ transform: `translate(${menu.x}px, ${menu.y}px)` }}
         onContextMenu={(event) => event.preventDefault()}
         className="fixed left-0 top-0 z-[110] w-56 overflow-hidden rounded-lg border border-border bg-surface p-1 shadow-lg"
       >
-        {LAYER_MENU_ITEMS.map(({ action, label, shortcut, Icon }) => {
-          const isUp = action === 'front' || action === 'forward';
-          return (
-            <button
-              key={action}
-              type="button"
-              role="menuitem"
-              disabled={isUp ? !canMoveUp : !canMoveDown}
-              onClick={() => {
-                onArrange(menu.id, action);
-                onClose();
-              }}
-              className="flex min-h-11 w-full items-center gap-2 rounded-md px-3 text-left text-sm text-content hover:bg-surface-hover hover:text-content-strong focus-visible:bg-surface-hover focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent pointer-fine:min-h-9"
-            >
-              <Icon size={14} aria-hidden="true" />
-              <span className="flex-1">{label}</span>
-              <kbd className="font-sans text-xs text-content-muted">{shortcut}</kbd>
-            </button>
-          );
-        })}
+        {(onGroup || onUngroup) && (
+          <button
+            type="button"
+            role="menuitem"
+            className={MENU_BUTTON_CLASS}
+            onClick={() => {
+              (onGroup ?? onUngroup)?.();
+              onClose();
+            }}
+          >
+            {onGroup ? <Group size={14} /> : <Ungroup size={14} />}
+            <span className="flex-1">{onGroup ? 'Group objects' : 'Ungroup'}</span>
+            <kbd className="font-sans text-xs text-content-muted">
+              {MOD}
+              {onUngroup && SHIFT}G
+            </kbd>
+          </button>
+        )}
+        {!onGroup &&
+          LAYER_MENU_ITEMS.map(({ action, label, shortcut, Icon }) => {
+            const isUp = action === 'front' || action === 'forward';
+            return (
+              <button
+                key={action}
+                type="button"
+                role="menuitem"
+                disabled={isUp ? !canMoveUp : !canMoveDown}
+                onClick={() => {
+                  onArrange(menu.id, action);
+                  onClose();
+                }}
+                className={MENU_BUTTON_CLASS}
+              >
+                <Icon size={14} aria-hidden="true" />
+                <span className="flex-1">{label}</span>
+                <kbd className="font-sans text-xs text-content-muted">{shortcut}</kbd>
+              </button>
+            );
+          })}
       </div>
     </>
   );

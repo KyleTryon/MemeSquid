@@ -1,6 +1,7 @@
 export interface TextElement {
   id: string;
   type: 'text';
+  groupId?: string;
   text: string;
   x: number;
   y: number;
@@ -54,6 +55,7 @@ interface BaseImageElement {
 
 export interface ImageElement extends BaseImageElement {
   type: 'image';
+  groupId?: string;
   rotation?: number;
   opacity?: number;
   zIndex?: number;

@@ -66,8 +66,7 @@ export const useAxisLockedDrag = (afterDragMove?: () => void): AxisLockedDragHan
 };
 
 export const useSelectedTransformer = (
-  isSelected: boolean,
-  targetId: string | null,
+  targetIds: readonly string[],
   containerRef: RefObject<Konva.Container | null>,
   transformerRef: RefObject<Konva.Transformer | null>,
   refreshKey?: string | number,
@@ -80,16 +79,16 @@ export const useSelectedTransformer = (
   useEffect(() => {
     const transformer = transformerRef.current;
     if (!transformer) return;
-    const node = isSelected && targetId ? containerRef.current?.findOne(`#${targetId}`) : null;
-    if (!node) {
+    const nodes = targetIds.flatMap((id) => containerRef.current?.findOne(`#${id}`) ?? []);
+    if (!nodes.length) {
       transformer.nodes([]);
       transformer.getLayer()?.batchDraw();
       return;
     }
 
-    transformer.nodes([node]);
-    onAttach(node, transformer);
+    transformer.nodes(nodes);
+    onAttach(nodes[0], transformer);
     transformer.forceUpdate();
     transformer.getLayer()?.batchDraw();
-  }, [containerRef, isSelected, refreshKey, targetId, transformerRef]);
+  }, [containerRef, refreshKey, targetIds, transformerRef]);
 };
