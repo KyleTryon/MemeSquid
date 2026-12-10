@@ -1,0 +1,15 @@
+{
+  "id": "seriously-right-in-front-of-my",
+  "title": "Seriously, Right in Front of My",
+  "aliases": ["Flork Seriously"],
+  "tags": ["disbelief", "reaction"],
+  "groupIds": ["flork"],
+  "references": [
+    {
+      "kind": "imgflip-template",
+      "templateId": "610952203",
+      "url": "https://imgflip.com/memetemplate/610952203/Seriously-Right-in-front-of-my"
+    }
+  ],
+  "image": { "width": 1080, "height": 1080 }
+}

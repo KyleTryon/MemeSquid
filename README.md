@@ -10,6 +10,7 @@ The free, local-first meme editor behind [memesquid.com](https://memesquid.com).
 - **Built-in Template Library:** Search and filter the curated local catalog by title, tag, franchise, or artist.
 - **Layered Editing:** Combine multiple images, reorder layers, draw freehand, and undo or redo edits.
 - **Object groups:** Shift-click text and images on the canvas, then choose **Group objects** or press Ctrl/Cmd+G. On mobile, open **Layers** and tap **Select multiple**. Drag, resize, rotate, reorder, or delete the group together. Choose **Ungroup** or press Ctrl/Cmd+Shift+G to edit the objects individually.
+- **Comic panels:** Choose **Comic panels** on desktop or open **Add** on mobile. **Right** inserts a blank panel after the active panel, **Below** starts a new row, and **Duplicate right** copies its editable artwork and groups. Use the panel picker to switch panels and Canvas settings to adjust the gutter. Export saves the entire page.
 - **Brush Smoothing:** Draw flowing curves with smoothing enabled at 50% by default. Adjust Smoothing in Draw settings from 0% (direct drawing) to 100%; each new stroke retains its own setting.
 - **Local Background Removal:** Remove or restore the background on the main image or any additional image. Inference runs locally in a browser worker; images are not uploaded to a removal service.
 - **Quick Image Controls:** Flip imported images horizontally or vertically from the canvas controls.

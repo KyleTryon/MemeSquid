@@ -1,5 +1,6 @@
 export interface TextElement {
   id: string;
+  panelId?: string;
   type: 'text';
   groupId?: string;
   text: string;
@@ -26,7 +27,15 @@ export interface TextElement {
 
 export type CanvasFill = { type: 'transparent' } | { type: 'solid'; color: string };
 
+export interface ComicLayout {
+  panelWidth: number;
+  panelHeight: number;
+  gutter: number;
+  rows: string[][];
+}
+
 export interface CanvasState {
+  comic?: ComicLayout;
   width: number;
   height: number;
   fill: CanvasFill;
@@ -41,6 +50,7 @@ export interface CropRect {
 
 interface BaseImageElement {
   id: string;
+  panelId?: string;
   image: HTMLImageElement | HTMLCanvasElement;
   x: number;
   y: number;
@@ -63,6 +73,7 @@ export interface ImageElement extends BaseImageElement {
 
 export interface LineElement {
   id: string;
+  panelId?: string;
   type: 'line';
   points: number[];
   color: string;
