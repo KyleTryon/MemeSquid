@@ -1,0 +1,9 @@
+{
+  "id": "mr-bean-waiting",
+  "title": "Mr. Bean Waiting",
+  "aliases": ["Waiting Mr. Bean"],
+  "tags": ["impatient", "reaction", "waiting"],
+  "groupIds": ["mr-bean"],
+  "references": [],
+  "image": { "width": 860, "height": 721 }
+}

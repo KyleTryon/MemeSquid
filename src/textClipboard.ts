@@ -33,7 +33,10 @@ export const copyTextElement = (
   clipboard: Pick<DataTransfer, 'setData'>,
   text: TextElement,
 ): void => {
-  clipboard.setData(TEXT_ELEMENT_CLIPBOARD_TYPE, JSON.stringify(text));
+  clipboard.setData(
+    TEXT_ELEMENT_CLIPBOARD_TYPE,
+    JSON.stringify({ ...text, panelId: undefined, groupId: undefined }),
+  );
   clipboard.setData('text/plain', text.allCaps ? text.text.toUpperCase() : text.text);
 };
 
